@@ -1,6 +1,6 @@
 # demo: Cutebots push an object to a goal
 
-Open **`swarm_demo.ipynb`** and run it top to bottom. `MODE = "sim"` needs no hardware. `MODE = "ble"` uses the real cars, plus the phone running the **arrow** camera page at **https://noel-prog1.github.io/ECE4001_Capstone/arrow/** (source: `../Cutebot_Arrow_Update/phone_camera.html`). It works with **1 to 4 cars**: list their micro:bit names in `NAMES`, robot 0 first.
+Open **`swarm_demo.ipynb`** and run it top to bottom. `MODE = "sim"` needs no hardware. `MODE = "ble"` uses the real cars, plus the phone running the **arrow** camera page at **https://noel-prog1.github.io/ECE4001_Capstone/arrow/** (source: [`../arrow/`](../arrow/README.md)). It works with **1 to 4 cars**: list their micro:bit names in `NAMES`, robot 0 first.
 
 ```
 phone arrow page ─BLE─▶ scene.Tracker ─────────▶ controller.DemoBrain ─▶ protocol line ─BLE─▶ cars

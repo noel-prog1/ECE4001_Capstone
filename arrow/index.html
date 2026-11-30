@@ -23,12 +23,15 @@
   #conn.on { background:var(--panel); color:var(--text); }
   #hint { color:var(--dim); font-size:.9rem; margin:6px 0; }
   input[type=range] { flex:1; min-width:120px; }
+  select#cam { flex:1; min-width:0; }
+  .dim { color:var(--dim); font-size:.85rem; }
+  [hidden] { display:none !important; }
 </style>
 </head>
 <body>
 <header><h1>Camera hub</h1><div id="status">starting…</div></header>
 <canvas id="view" width="320" height="240"></canvas>
-<p id="hint">Use a solid, long triangle per bot. Choose its label, then tap inside the marker to teach its colour. The dot marks the pointed end.</p>
+<p id="hint">Use a solid, long triangle per bot. Choose its label, then tap inside the marker to teach its colour. The dot marks the pointed end. For the widest view, choose the ultra-wide back camera (0.5×) and point the phone straight down.</p>
 <div class="row" id="swatches"></div>
 <div class="row">
   <label for="n">Bots</label>
@@ -36,12 +39,26 @@
   <label for="tol">Colour tolerance</label>
   <input type="range" id="tol" min="5" max="40" value="15">
 </div>
+<div class="row">
+  <label for="cam">Camera</label>
+  <select id="cam"><option value="">Default back camera</option></select>
+</div>
+<div class="row" id="zoomRow" hidden>
+  <label for="zoom">Zoom</label>
+  <input type="range" id="zoom" step="0.1">
+  <span id="zoomVal" class="dim"></span>
+</div>
+<div class="row">
+  <label for="detail">Detail</label>
+  <select id="detail"><option value="320">Standard</option><option value="480">High</option><option value="640">Maximum</option></select>
+  <span id="perf" class="dim"></span>
+</div>
 <button id="conn">Connect to laptop</button>
 
 <script>
 const SERVICE = "12345678-1234-5678-1234-56789abcdef0";   // must match laptop_hub.py
 const CHAR    = "12345678-1234-5678-1234-56789abcdef1";
-const W = 320, H = 240;          // analysis resolution (4:3)
+let W = 320, H = 240;            // analysis resolution (4:3); set by "Detail"
 const SEND_MS = 80;              // ~12 packets per second
 const MIN_BLOB = 4;              // ignore blobs smaller than this many pixels
 const NO_VALUE = 255;
@@ -185,15 +202,77 @@ view.addEventListener("click", e => {
   drawSwatches();
 });
 
-// ---- Camera -------------------------------------------------------------
+// ---- Detail: analysis resolution ------------------------------------------
+// A wider lens makes every marker smaller in the picture; analysing more
+// pixels keeps small or distant markers detectable (at some CPU cost).
+function setDetail(w) {
+  W = w; H = Math.round(w * 3 / 4);
+  small.width = W; small.height = H; lastPx = null;
+  $("detail").value = String(w);
+}
+{
+  let d = 320;
+  try { d = +localStorage.getItem("detail") || 320; } catch (e) {}
+  setDetail([320, 480, 640].includes(d) ? d : 320);
+}
+$("detail").onchange = e => { setDetail(+e.target.value); try { localStorage.setItem("detail", W); } catch (er) {} };
+
+// ---- Camera: lens choice and zoom --------------------------------------------
+let stream = null;
+async function listCameras(activeId) {
+  let devs = [];
+  try { devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput"); } catch (e) {}
+  const back = d => /back|rear|environment/i.test(d.label) ? 1 : 0;
+  devs.sort((a, b) => back(b) - back(a));
+  const sel = $("cam"); sel.innerHTML = "";
+  devs.forEach((d, i) => {
+    const o = document.createElement("option");
+    o.value = d.deviceId; o.textContent = d.label || ("Camera " + (i + 1));
+    if (d.deviceId === activeId) o.selected = true;
+    sel.append(o);
+  });
+}
+function setupZoom(track) {
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  const row = $("zoomRow"), z = $("zoom");
+  if (!caps.zoom || !(caps.zoom.max > caps.zoom.min)) { row.hidden = true; return; }
+  row.hidden = false;
+  z.min = caps.zoom.min; z.max = caps.zoom.max; z.step = caps.zoom.step || 0.1;
+  let want = caps.zoom.min;                          // widest unless the user chose otherwise
+  try { const v = parseFloat(localStorage.getItem("zoom")); if (v >= caps.zoom.min && v <= caps.zoom.max) want = v; } catch (e) {}
+  const apply = v => track.applyConstraints({ advanced: [{ zoom: v }] })
+    .then(() => { $("zoomVal").textContent = (+v).toFixed(1) + "×"; }).catch(() => {});
+  z.value = want; apply(want);
+  z.oninput = e => { apply(+e.target.value); try { localStorage.setItem("zoom", e.target.value); } catch (er) {} };
+}
+async function openCamera(deviceId) {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  const v = { width: { ideal: 1280 }, height: { ideal: 960 } };
+  if (deviceId) v.deviceId = { exact: deviceId }; else v.facingMode = "environment";
+  stream = await navigator.mediaDevices.getUserMedia({ video: v, audio: false });
+  video.srcObject = stream; await video.play();
+  const track = stream.getVideoTracks()[0];
+  await listCameras(track.getSettings ? track.getSettings().deviceId : undefined);
+  setupZoom(track);
+}
 async function startCamera() {
   if (!isSecureContext) { setStatus("Camera needs HTTPS (or localhost)", "bad"); return; }
   try {
-    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: 640, height: 480 }, audio: false });
-    video.srcObject = s; await video.play();
+    await openCamera(null);                            // grants permission, so lens names appear
+    let saved = "";
+    try { saved = localStorage.getItem("camLabel") || ""; } catch (e) {}
+    const match = [...$("cam").options].find(o => o.textContent === saved);
+    if (match && !match.selected) await openCamera(match.value);
     if (navigator.bluetooth) setStatus("camera ready");
   } catch (e) { setStatus("Camera blocked: " + e.message, "bad"); }
 }
+$("cam").onchange = async e => {
+  const opt = e.target.options[e.target.selectedIndex];
+  try {
+    await openCamera(e.target.value);
+    try { localStorage.setItem("camLabel", opt ? opt.textContent : ""); } catch (er) {}
+  } catch (er) { setStatus("Camera failed: " + er.message, "bad"); }
+};
 
 // ---- Bluetooth ------------------------------------------------------------
 let dev = null, chr = null, writing = false, want = false, wake = null;
@@ -230,6 +309,7 @@ $("conn").onclick = async () => {
 };
 
 // ---- Main loop: grab frame, find markers, draw, send -------------------------
+let perfMs = 0, perfN = 0;
 function tick() {
   if (video.readyState < 2) return;
   const vw = video.videoWidth, vh = video.videoHeight;
@@ -241,9 +321,14 @@ function tick() {
   lastPx = sctx.getImageData(0, 0, W, H).data;
 
   const k = keys(), refs = k.map(key => cal[key] || null);
+  const t0 = performance.now();
   const blobs = analyze(lastPx, W, H, refs, tol);
   const target = blobs[0][0];
   const poses = blobs.slice(1).map(list => list.length ? arrowPose(list[0], W) : null);
+  perfMs = perfMs * 0.9 + (performance.now() - t0) * 0.1;
+  if (++perfN % 12 === 0) {
+    $("perf").textContent = `${W}×${H}, ${perfMs.toFixed(0)} ms` + (perfMs > 60 ? " (slow: lower Detail)" : "");
+  }
   const sx2 = view.width / W, sy2 = view.height / H;
   vctx.lineWidth = 2;
   vctx.font = "bold 14px system-ui";

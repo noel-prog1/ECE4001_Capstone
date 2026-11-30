@@ -49,7 +49,7 @@ Plain ASCII text lines ending in "\\n". A BLE write carries at most 20 bytes,
 so each message is limited to 19 characters plus the newline. send() raises
 ValueError for anything longer.
 
-PHONE -> LAPTOP PACKET (written by phone_camera.html)
+PHONE -> LAPTOP PACKET (written by the phone camera page, arrow/index.html)
 -----------------------------------------------------
     byte 0 = N (number of bots), then 3 + 4*N bytes in total:
     [N, targetX, targetY, rear1X, rear1Y .. rearNX, rearNY, front1X, front1Y .. frontNX, frontNY]
@@ -96,7 +96,7 @@ UART_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 UART_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"   # Nordic: laptop -> device
 UART_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"   # Nordic: device -> laptop
 
-# Custom service/characteristic for the phone. Must equal phone_camera.html.
+# Custom service/characteristic for the phone. Must equal the phone camera page.
 PHONE_SERVICE_UUID = "12345678-1234-5678-1234-56789abcdef0"
 PHONE_CHAR_UUID = "12345678-1234-5678-1234-56789abcdef1"
 ADVERTISED_NAME = "CamHub"                 # used on Linux/macOS; Windows ignores it

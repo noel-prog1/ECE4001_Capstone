@@ -1,5 +1,5 @@
 """
-scene.py - decode the ARROW phone page's packets (Cutebot_Arrow_Update) into
+scene.py - decode the ARROW phone page's packets (../arrow/index.html) into
 car poses, and keep the latest frame for the controller.
 
 Packet (unchanged wire format, new meaning):

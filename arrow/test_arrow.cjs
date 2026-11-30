@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 
-const html = fs.readFileSync(__dirname + "/phone_camera.html", "utf8");
+const html = fs.readFileSync(__dirname + "/index.html", "utf8");
 const pure = html.split("/*PURE*/")[1].split("/*END_PURE*/")[0];
 const { analyze, arrowPose, buildPacket } = vm.runInNewContext(
   pure + "\n({ analyze, arrowPose, buildPacket })", { MIN_BLOB: 4, NO_VALUE: 255 }
