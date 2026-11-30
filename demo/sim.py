@@ -7,6 +7,10 @@ SimCore      kinematic world in metres. Cars move like the trained policy's
              both, reverse at 0.65x. Cars are discs that push a round object.
              Each car obeys a protocol.BotReceiver, i.e. the real firmware's
              command rules (IDs, sequence numbers, 300 ms watchdog).
+             The camera can look straight down (default) or be TILTED, with the
+             practical problems that brings: far arrows too small to detect,
+             noisy apparent lengths, darker patches where tracking fails, and
+             the object hiding cars behind it.
 SimWorld     real-time wrapper: behaves like a links.Link for commands and
              calls on_camera(raw, t) with arrow-page packets, with latency.
 simulate()   fast, deterministic run of the whole loop (no real time) for tests.
@@ -20,13 +24,19 @@ import time
 from collections import deque
 from typing import Callable, Optional
 
+import numpy as np
+
 import _paths  # noqa: F401  (puts ../comms on sys.path)
 import links
 import protocol
 from controller import DemoBrain, PushParams
-from scene import ASPECT, Tracker, view_to_byte
+from scene import ASPECT, IMAGE_CORNERS, Tracker, apply_h, homography, view_to_byte
 
 STOP, FWD, ROT_L, ROT_R, FWD_L, FWD_R, REV = range(7)
+PAGE_WIDTH_PX = 320            # the arrow page analyses a 320 x 240 picture
+
+# A typical hand-placed phone: picture bottom sees 1.0 m of floor, top 1.8 m, 1.3 m apart.
+TILTED = {"near": 1.0, "far": 1.8, "depth": 1.3}
 
 
 class SimCore:
@@ -35,34 +45,78 @@ class SimCore:
                  speed: float = 0.20, turn_rate: float = 3.0,
                  pos_noise: float = 0.003, heading_noise_deg: float = 2.0, dropout: float = 0.02,
                  cars: Optional[list] = None, obj: Optional[tuple] = None,
-                 motor_flip: bool = False, arrow_backwards: tuple = ()) -> None:
+                 motor_flip: bool = False, arrow_backwards: tuple = (),
+                 camera: Optional[dict] = None, min_arrow_px: float = 0.0, len_noise: float = 0.0,
+                 dark_zones: tuple = (), occlusion: bool = False,
+                 cam_height: float = 1.0, obj_height: float = 0.10) -> None:
         self.n = n_cars
         self.rng = random.Random(seed)
-        self.view_h, self.view_w = view_h, view_h * ASPECT
         self.arrow_len, self.car_r, self.obj_r = arrow_len, car_radius, obj_radius
         self.speed, self.turn_rate = speed, turn_rate
         self.pos_noise, self.heading_noise = pos_noise, math.radians(heading_noise_deg)
-        self.dropout = dropout
+        self.dropout, self.len_noise, self.min_arrow_px = dropout, len_noise, min_arrow_px
+        self.dark_zones, self.occlusion = list(dark_zones), occlusion
+        self.cam_height, self.obj_height = cam_height, obj_height
         self.motor_flip = motor_flip                 # simulate rotate-left turning clockwise
         self.arrow_backwards = set(arrow_backwards)  # simulate a triangle stuck on backwards
         self.receivers = [protocol.BotReceiver() for _ in range(n_cars)]
-        m = 0.15
-        self.obj = list(obj) if obj else [self.rng.uniform(0.35, self.view_w - 0.35),
-                                          self.rng.uniform(0.3, view_h - 0.3)]
+
+        if camera is None:                           # straight down, view_h metres tall
+            vw = view_h * ASPECT
+            self.world_poly = [(0, 0), (vw, 0), (vw, view_h), (0, view_h)]
+            self.cam_ground = (vw / 2, view_h / 2)
+        else:                                        # tilted: a trapezoid of floor
+            near, far, depth = camera["near"], camera["far"], camera["depth"]
+            cx = far / 2
+            self.world_poly = [(cx - near / 2, 0), (cx + near / 2, 0),
+                               (cx + far / 2, depth), (cx - far / 2, depth)]
+            self.cam_ground = (cx, -depth * near / (far - near))   # where the sides meet
+        self.H_iw = homography(IMAGE_CORNERS, self.world_poly)     # image -> floor
+        self.H_wi = np.linalg.inv(self.H_iw)
+
+        rnd = self.rng.uniform
+        self.obj = list(obj) if obj else list(self.to_world(rnd(0.28, ASPECT - 0.28), rnd(0.25, 0.75)))
         self.cars = []                               # [x, y, heading]
         for k in range(n_cars):
             if cars:
                 self.cars.append(list(cars[k]))
                 continue
-            for _ in range(200):
-                c = [self.rng.uniform(m, self.view_w - m), self.rng.uniform(m, view_h - m),
-                     self.rng.uniform(-math.pi, math.pi)]
+            for _ in range(500):                     # where a person would put it: visible
+                c = [*self.to_world(rnd(0.12, ASPECT - 0.12), rnd(0.12, 0.88)), rnd(-math.pi, math.pi)]
                 if (math.dist(c[:2], self.obj) > self.obj_r + self.car_r + 0.05 and
-                        all(math.dist(c[:2], o[:2]) > 2.5 * self.car_r for o in self.cars)):
+                        all(math.dist(c[:2], o[:2]) > 2.5 * self.car_r for o in self.cars) and
+                        self._clearly_visible(*c)):
                     break
             self.cars.append(c)
 
-    # -- physics -----------------------------------------------------------
+    # -- geometry ------------------------------------------------------------
+    def to_view(self, x: float, y: float) -> tuple[float, float]:
+        """Floor (m) -> image coordinates."""
+        return apply_h(self.H_wi, x, y)
+
+    def to_world(self, u: float, v: float) -> tuple[float, float]:
+        return apply_h(self.H_iw, u, v)
+
+    @staticmethod
+    def _in_image(u: float, v: float) -> bool:
+        return 0 <= u <= ASPECT and 0 <= v <= 1
+
+    def _clearly_visible(self, x: float, y: float, h: float) -> bool:
+        hx, hy = math.cos(h) * self.arrow_len / 2, math.sin(h) * self.arrow_len / 2
+        r, f = self.to_view(x - hx, y - hy), self.to_view(x + hx, y + hy)
+        px = math.dist(r, f) / ASPECT * PAGE_WIDTH_PX
+        return (self._in_image(*r) and self._in_image(*f) and px >= 1.4 * self.min_arrow_px
+                and not self._hidden_by_object(x, y))
+
+    def random_goal(self, rng: random.Random, min_dist: float = 0.45) -> tuple[float, float]:
+        """A goal (image coordinates) well inside the picture, away from the object."""
+        for _ in range(500):
+            g = (rng.uniform(0.25, ASPECT - 0.25), rng.uniform(0.25, 0.75))
+            if math.dist(self.to_world(*g), self.obj) > min_dist:
+                return g
+        return g
+
+    # -- physics -------------------------------------------------------------
     def step(self, dt: float) -> None:
         for c, r in zip(self.cars, self.receivers):
             a = r.action
@@ -88,19 +142,36 @@ class SimCore:
                     d = math.hypot(dx, dy)
                     over = 2 * self.car_r - d
                     if over > 0 and d > 1e-9:
-                        a[0] -= over / 2 * dx / d; a[1] -= over / 2 * dy / d
-                        b[0] += over / 2 * dx / d; b[1] += over / 2 * dy / d
+                        a[0] -= over / 2 * dx / d
+                        a[1] -= over / 2 * dy / d
+                        b[0] += over / 2 * dx / d
+                        b[1] += over / 2 * dy / d
 
     def tick_watchdogs(self, now_ms: float) -> None:
         for r in self.receivers:
             r.tick(now_ms)
 
-    # -- camera ------------------------------------------------------------
-    def _inside(self, x: float, y: float) -> bool:
-        return 0 <= x <= self.view_w and 0 <= y <= self.view_h
+    # -- camera --------------------------------------------------------------
+    def _detected(self, x: float, y: float) -> bool:
+        if self.rng.random() < self.dropout:
+            return False
+        for x0, y0, x1, y1, p in self.dark_zones:
+            if x0 <= x <= x1 and y0 <= y <= y1 and self.rng.random() >= p:
+                return False
+        return True
 
-    def to_view(self, x: float, y: float) -> tuple[float, float]:
-        return x / self.view_h, y / self.view_h
+    def _hidden_by_object(self, x: float, y: float) -> bool:
+        """Car marker hidden behind the object, as seen from the camera."""
+        if not self.occlusion:
+            return False
+        gx, gy = self.cam_ground
+        ox, oy = self.obj
+        dist = math.hypot(ox - gx, oy - gy) or 1e-9
+        rx, ry = (ox - gx) / dist, (oy - gy) / dist
+        along = (x - ox) * rx + (y - oy) * ry
+        lateral = abs(-(x - ox) * ry + (y - oy) * rx)
+        shadow = max(0.0, self.obj_height - 0.04) * dist / (self.cam_height - self.obj_height)
+        return 0 < along < shadow + self.obj_r and lateral < self.obj_r + 0.02
 
     def packet(self, n_page: Optional[int] = None) -> bytes:
         """What the arrow page would send right now."""
@@ -108,30 +179,40 @@ class SimCore:
         g = self.rng.gauss
         nv = [255, 255]
         out_t = nv
-        if self._inside(*self.obj) and self.rng.random() >= self.dropout:
-            out_t = list(view_to_byte(*self.to_view(self.obj[0] + g(0, self.pos_noise),
-                                                    self.obj[1] + g(0, self.pos_noise))))
+        ou, ov = self.to_view(self.obj[0] + g(0, self.pos_noise), self.obj[1] + g(0, self.pos_noise))
+        if self._in_image(ou, ov) and self._detected(*self.obj):
+            out_t = list(view_to_byte(ou, ov))
         rears, fronts = [], []
         for k in range(n_page):
             if k >= self.n:
-                rears += nv; fronts += nv
+                rears += nv
+                fronts += nv
                 continue
             x, y, h = self.cars[k]
-            if not self._inside(x, y) or self.rng.random() < self.dropout:
-                rears += nv; fronts += nv
-                continue
             x, y = x + g(0, self.pos_noise), y + g(0, self.pos_noise)
             h += g(0, self.heading_noise) + (math.pi if k in self.arrow_backwards else 0.0)
             hx, hy = math.cos(h) * self.arrow_len / 2, math.sin(h) * self.arrow_len / 2
-            rears += view_to_byte(*self.to_view(x - hx, y - hy))
-            fronts += view_to_byte(*self.to_view(x + hx, y + hy))
+            r_img, f_img = self.to_view(x - hx, y - hy), self.to_view(x + hx, y + hy)
+            if self.len_noise:                       # the page measures length from edge pixels
+                s = 1 + g(0, self.len_noise)
+                mu, mv = (r_img[0] + f_img[0]) / 2, (r_img[1] + f_img[1]) / 2
+                r_img = (mu + (r_img[0] - mu) * s, mv + (r_img[1] - mv) * s)
+                f_img = (mu + (f_img[0] - mu) * s, mv + (f_img[1] - mv) * s)
+            px = math.dist(r_img, f_img) / ASPECT * PAGE_WIDTH_PX
+            if (not (self._in_image(*r_img) and self._in_image(*f_img)) or px < self.min_arrow_px
+                    or not self._detected(x, y) or self._hidden_by_object(x, y)):
+                rears += nv
+                fronts += nv
+                continue
+            rears += view_to_byte(*r_img)
+            fronts += view_to_byte(*f_img)
         return bytes([n_page, *out_t, *rears, *fronts])
 
     def object_view(self) -> tuple[float, float]:
         return self.to_view(*self.obj)
 
-    def move_object(self, x_view: float, y_view: float) -> None:
-        self.obj = [x_view * self.view_h, y_view * self.view_h]
+    def move_object(self, u: float, v: float) -> None:
+        self.obj = list(self.to_world(u, v))
 
 
 class SimWorld(links.Link):
@@ -188,10 +269,13 @@ class SimWorld(links.Link):
 
 def simulate(core: SimCore, params: PushParams, goal: tuple[float, float], seconds: float = 120,
              period: float = 0.14, cam_period: float = 0.08, cam_latency: float = 0.07,
-             cmd_latency: float = 0.015, dt: float = 0.01, smooth: int = 1) -> dict:
-    """Run camera -> brain -> protocol -> cars -> physics in simulated time."""
-    tracker = Tracker(smooth=smooth)
-    brain = DemoBrain(core.n, params, goal)
+             cmd_latency: float = 0.015, dt: float = 0.01, smooth: int = 1,
+             tracker: Optional[Tracker] = None, insets: Optional[list] = None) -> dict:
+    """Run camera -> brain -> protocol -> cars -> physics in simulated time.
+    `goal` is in image coordinates. Pass a `tracker` to reuse (or collect) a
+    perspective calibration, and `insets` to keep learned edges across runs."""
+    tracker = tracker or Tracker(smooth=smooth)
+    brain = DemoBrain(core.n, params, goal, insets=insets)
     for i, r in enumerate(core.receivers):
         r.handle(protocol.encode_assign(i), 0)
     cams: deque = deque()
@@ -207,11 +291,12 @@ def simulate(core: SimCore, params: PushParams, goal: tuple[float, float], secon
         while cams and cams[0][0] <= t:
             tracker.on_packet(cams.popleft()[1], t)
         if t >= next_ctl:
-            actions, info = brain.decide(tracker.latest, tracker.arrow_len, t)
+            actions, info = brain.decide(tracker, t)
             seq += 1
             cmds.append((t + cmd_latency, protocol.encode_actions(seq, actions)))
             log.append({"t": round(t, 3), "cars": [tuple(c) for c in core.cars],
-                        "obj": tuple(core.obj), "actions": actions, "modes": info.get("modes")})
+                        "obj": tuple(core.obj), "actions": actions, "modes": info.get("modes"),
+                        "track": info.get("track")})
             if info.get("finished"):
                 return {"success": True, "time": t, "log": log, "info": info}
             next_ctl += period

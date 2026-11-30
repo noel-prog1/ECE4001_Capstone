@@ -9,12 +9,13 @@ The arrow page derives rear_i and front_i from car i's single triangle, so
 front_i belongs to car i (laptop_hub.parse_scene drops missing fronts and so
 loses that pairing - use decode_arrow_packet instead).
 
-View frame used everywhere in the demo:
+Image frame (what the page reports):
     x to the right, 0 .. 4/3;  y UP, 0 .. 1 (picture bottom = 0)
+Floor frame (what the controller uses): the image frame with the camera's
+perspective removed by Rectifier, which learns the tilt from the fact that
+every arrow has the same real length. Before calibration the two are equal
+(correct for a camera looking straight down).
     heading = angle of rear->front, counter-clockwise from +x, radians.
-With the phone looking straight down this is a true top view, so "rotate
-left" on a car increases its heading. Distances are in picture heights; the
-controller converts them to car lengths using the measured arrow length.
 """
 from __future__ import annotations
 
@@ -23,6 +24,8 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Optional
+
+import numpy as np
 
 ASPECT = 4.0 / 3.0
 NO_VALUE = 255
@@ -44,6 +47,21 @@ class Frame:
     target: Optional[tuple[float, float]]
     robots: list[Optional[Pose]]        # index = robot ID (page "Bot i+1")
     raw: bytes
+    img_target: Optional[tuple[float, float]] = None   # target in IMAGE coordinates
+
+
+def endpoints(p: Pose) -> tuple[tuple[float, float], tuple[float, float]]:
+    """(rear, front) points of a pose's arrow."""
+    hx, hy = math.cos(p.heading) * p.length / 2, math.sin(p.heading) * p.length / 2
+    return (p.x - hx, p.y - hy), (p.x + hx, p.y + hy)
+
+
+def pose_from(rear, front) -> Optional[Pose]:
+    dx, dy = front[0] - rear[0], front[1] - rear[1]
+    length = math.hypot(dx, dy)
+    if length < 1e-9:
+        return None
+    return Pose((rear[0] + front[0]) / 2, (rear[1] + front[1]) / 2, math.atan2(dy, dx), length)
 
 
 def byte_to_view(xb: int, yb: int) -> Optional[tuple[float, float]]:
@@ -82,6 +100,157 @@ def decode_arrow_packet(raw: bytes, t: Optional[float] = None) -> Optional[Frame
     return Frame(time.monotonic() if t is None else t, n, target, robots, bytes(raw))
 
 
+IMAGE_CORNERS = ((0.0, 0.0), (ASPECT, 0.0), (ASPECT, 1.0), (0.0, 1.0))   # anticlockwise
+EDGE_NAMES = ("bottom", "right", "top", "left")
+
+
+def homography(src, dst) -> np.ndarray:
+    """3x3 H with dst ~ H @ src, from 4 point pairs."""
+    A = []
+    for (x, y), (u, v) in zip(src, dst):
+        A.append([x, y, 1, 0, 0, 0, -u * x, -u * y, -u])
+        A.append([0, 0, 0, x, y, 1, -v * x, -v * y, -v])
+    h = np.linalg.svd(np.asarray(A, float))[2][-1]
+    return (h / h[-1]).reshape(3, 3)
+
+
+def apply_h(H: np.ndarray, x: float, y: float) -> tuple[float, float]:
+    u, v, w = H @ (x, y, 1.0)
+    return float(u / w), float(v / w)
+
+
+class Rectifier:
+    """Removes the camera's perspective, learned from the arrows themselves.
+
+    Every arrow has the same real length, but a tilted camera makes it look
+    shorter where the floor is further away, and shorter or longer depending
+    on its direction. Rectifier fits the floor->image relation (a homography,
+    up to rotation/scale/shift, which don't matter) that makes all observed
+    arrows equally long:
+        w = 1 + l1*u + l2*v           (u, v = image point minus image centre)
+        floor = centre + s * (k1*u/w + k2*v/w,  v/w)
+    (l1, l2) is the horizon line (perspective); (k1, k2) the remaining
+    stretch/shear. Identity = (0, 0, 1, 0), i.e. camera looking straight down.
+    It needs observations spread over the picture and in several directions;
+    a fit is only accepted if it makes the arrow lengths clearly more uniform.
+    """
+    CX, CY = ASPECT / 2, 0.5
+    IDENTITY = (0.0, 0.0, 1.0, 0.0)
+
+    def __init__(self, max_obs: int = 4000) -> None:
+        self.theta = self.IDENTITY
+        self.scale = 1.0
+        self.obs: deque = deque(maxlen=max_obs)    # (rear_x, rear_y, front_x, front_y), image
+        self.report: dict = {"accepted": False, "reason": "not calibrated"}
+        self._inv: Optional[np.ndarray] = None     # floor -> image, built on demand
+
+    def map(self, x: float, y: float) -> tuple[float, float]:
+        l1, l2, k1, k2 = self.theta
+        u, v = x - self.CX, y - self.CY
+        w = 1.0 + l1 * u + l2 * v
+        u, v = u / w, v / w
+        return self.CX + self.scale * (k1 * u + k2 * v), self.CY + self.scale * v
+
+    def to_image(self, x: float, y: float) -> tuple[float, float]:
+        """Inverse of map(): floor -> image."""
+        if self.theta == self.IDENTITY and self.scale == 1.0:
+            return x, y
+        if self._inv is None:
+            self._inv = np.linalg.inv(homography(IMAGE_CORNERS, [self.map(*c) for c in IMAGE_CORNERS]))
+        return apply_h(self._inv, x, y)
+
+    @classmethod
+    def _lengths(cls, a: np.ndarray, th) -> np.ndarray:
+        l1, l2, k1, k2 = th
+        out = []
+        for xi, yi in ((0, 1), (2, 3)):
+            u, v = a[:, xi] - cls.CX, a[:, yi] - cls.CY
+            w = 1.0 + l1 * u + l2 * v
+            out.append((k1 * u / w + k2 * v / w, v / w))
+        return np.hypot(out[1][0] - out[0][0], out[1][1] - out[0][1])
+
+    def add(self, rear, front) -> None:
+        self.obs.append((rear[0], rear[1], front[0], front[1]))
+
+    def fit(self, min_obs: int = 120) -> dict:
+        from scipy.optimize import least_squares
+        rep = {"accepted": False, "observations": len(self.obs)}
+        if len(self.obs) < min_obs:
+            rep["reason"] = f"not enough data ({len(self.obs)} sightings, need {min_obs})"
+            return rep
+        a = np.asarray(self.obs, dtype=float)
+        mx, my = (a[:, 0] + a[:, 2]) / 2, (a[:, 1] + a[:, 3]) / 2
+        ang = np.arctan2(a[:, 3] - a[:, 1], a[:, 2] - a[:, 0])
+        axial = abs(np.mean(np.exp(2j * ang)))           # 1 = all one direction
+        rep["position_spread"] = round(float(max(np.std(mx), np.std(my))), 3)
+        rep["direction_variety"] = round(float(1 - axial), 2)
+        if rep["position_spread"] < 0.08:
+            rep["reason"] = "cars were seen in too small an area"
+            return rep
+        free = [0, 1] + ([2, 3] if axial < 0.85 else [])  # stretch needs several directions
+        base = np.array(self.IDENTITY)
+        reg = 0.02 * math.sqrt(len(a))
+
+        def full(p):
+            th = base.copy()
+            th[free] = p
+            return th
+
+        def resid(p):
+            L = self._lengths(a, full(p))
+            if np.any(~np.isfinite(L)) or np.any(L <= 0):
+                return np.full(len(a) + len(free), 10.0)
+            r = np.log(L)
+            return np.concatenate([r - np.mean(r), reg * (p - base[free])])
+
+        sol = least_squares(resid, base[free], loss="soft_l1", f_scale=0.05)
+        th = full(sol.x)
+        corners_w = [1 + th[0] * (x - self.CX) + th[1] * (y - self.CY) for x, y in IMAGE_CORNERS]
+        mad = lambda L: float(1.4826 * np.median(np.abs(np.log(L) - np.median(np.log(L)))))
+        before, after = mad(self._lengths(a, base)), mad(self._lengths(a, th))
+        rep.update(spread_before=round(before, 3), spread_after=round(after, 3))
+        if min(corners_w) < 0.2 or not 0.33 < th[2] < 3:
+            rep["reason"] = "fit implausible (horizon inside the picture)"
+            return rep
+        if after > 0.85 * before:
+            rep["reason"] = "no clear perspective found (camera may already look straight down)"
+            return rep
+        self.theta = tuple(float(v) for v in th)
+        self._inv = None
+        self.scale = float(np.median(self._lengths(a, base)) / np.median(self._lengths(a, th)))
+        # apparent size at the top (usually far) edge relative to the bottom edge
+        w_at = lambda y: 1 + th[1] * (y - self.CY)
+        rep["far_vs_near"] = round(float(w_at(1.0) / w_at(0.0)), 2)
+        rep["accepted"] = True
+        rep["reason"] = "perspective corrected"
+        self.report = rep
+        return rep
+
+
+class ViewBounds:
+    """The usable part of the camera picture, for targets given in FLOOR
+    coordinates. Margins and learned keep-outs are measured in the PICTURE
+    (image units), because what limits tracking - the frame edge, markers
+    getting too small to detect - is a property of the picture."""
+
+    def __init__(self, rect: Rectifier, margin: float, insets: list[float]) -> None:
+        self.rect, self.margin, self.insets = rect, margin, insets   # insets: bottom, right, top, left
+
+    def edge_distances(self, x: float, y: float) -> list[float]:
+        """Picture-space distance from a floor point to each picture edge (+ = inside)."""
+        u, v = self.rect.to_image(x, y)
+        return [v, ASPECT - u, 1.0 - v, u]
+
+    def clamp(self, x: float, y: float) -> tuple[float, float]:
+        u, v = self.rect.to_image(x, y)
+        m, ins = self.margin, self.insets
+        cu = min(max(u, m + ins[3]), ASPECT - m - ins[1])
+        cv = min(max(v, m + ins[0]), 1.0 - m - ins[2])
+        if (cu, cv) == (u, v):
+            return x, y
+        return self.rect.map(cu, cv)
+
+
 def _smooth(poses: list[Pose]) -> Pose:
     """Median position / length and circular-mean heading of a few poses."""
     med = lambda v: sorted(v)[len(v) // 2]
@@ -92,26 +261,62 @@ def _smooth(poses: list[Pose]) -> Pose:
 
 
 class Tracker:
-    """Holds the latest decoded frame and a running estimate of the arrow
-    length (the demo's unit of distance).
+    """Holds the latest frame (in FLOOR coordinates) and a running estimate of
+    the arrow length (the demo's unit of distance).
 
     smooth=k (k > 1) replaces each car's pose and the target with the median
     of its last k sightings, which removes most frame-to-frame jitter from the
     colour tracking at the cost of ~(k-1)/2 frames of extra delay. A car that
-    is not seen in the current frame stays None (never invented)."""
+    is not seen in the current frame stays None here; DemoBrain decides how
+    long to keep using its last known position."""
 
-    def __init__(self, smooth: int = 1) -> None:
+    def __init__(self, smooth: int = 1, rectifier: Optional[Rectifier] = None) -> None:
         self.smooth = max(1, smooth)
+        self.rect = rectifier or Rectifier()
         self._hist: dict = {}
         self.latest: Optional[Frame] = None
         self.count = 0
         self._lengths: deque[float] = deque(maxlen=60)
+        self._img_lengths: deque[float] = deque(maxlen=200)
         self._listeners = []
 
+    @property
+    def img_arrow_len(self) -> Optional[float]:
+        """Median arrow length in the PICTURE (image units)."""
+        if not self._img_lengths:
+            return None
+        s = sorted(self._img_lengths)
+        return s[len(s) // 2]
+
+    def to_floor(self, pt):
+        return None if pt is None else self.rect.map(*pt)
+
+    def view_polygon(self) -> list[tuple[float, float]]:
+        """The camera's picture outline in floor coordinates (anticlockwise)."""
+        return [self.rect.map(x, y) for x, y in IMAGE_CORNERS]
+
+    def recalibrate(self) -> dict:
+        """Fit the perspective from all arrows seen so far."""
+        rep = self.rect.fit()
+        if rep.get("accepted"):
+            self._hist.clear()
+            self._lengths.clear()
+        return rep
+
     def on_packet(self, raw: bytes, t: Optional[float] = None) -> None:
-        frame = decode_arrow_packet(raw, t)
-        if frame is None:
+        img = decode_arrow_packet(raw, t)
+        if img is None:
             return
+        robots = []
+        for r in img.robots:
+            if r is None:
+                robots.append(None)
+                continue
+            rear, front = endpoints(r)
+            self.rect.add(rear, front)
+            self._img_lengths.append(r.length)
+            robots.append(pose_from(self.rect.map(*rear), self.rect.map(*front)))
+        frame = Frame(img.t, img.n, self.to_floor(img.target), robots, img.raw, img.target)
         if self.smooth > 1:
             frame = self._smoothed(frame)
         self.latest = frame
@@ -136,7 +341,7 @@ class Tracker:
             th.append(frame.target)
             med = lambda v: sorted(v)[len(v) // 2]
             target = (med([p[0] for p in th]), med([p[1] for p in th]))
-        return Frame(frame.t, frame.n, target, robots, frame.raw)
+        return Frame(frame.t, frame.n, target, robots, frame.raw, frame.img_target)
 
     def add_listener(self, fn) -> None:
         self._listeners.append(fn)

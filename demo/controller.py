@@ -26,7 +26,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
-from scene import Frame, Pose
+from scene import EDGE_NAMES, IMAGE_CORNERS, Pose, Rectifier, ViewBounds
 
 STOP, FWD, ROT_L, ROT_R, FWD_L, FWD_R, REV = range(7)
 FLIP = {ROT_L: ROT_R, ROT_R: ROT_L, FWD_L: FWD_R, FWD_R: FWD_L}
@@ -52,8 +52,12 @@ class PushParams:
     push_abort_deg: float = 70.0    # pushing but object this far off-heading -> re-approach
     lost_contact: float = 1.3       # pushing car this far from its pushing position -> re-approach
     yield_dist: float = 1.2         # stop if another car is this close ahead
-    view: tuple = (0.0, 0.0, 4 / 3, 1.0)   # camera view (x0, y0, x1, y1), view units
-    edge_margin: float = 0.8        # keep approach targets this far inside the view (CL)
+    edge_margin: float = 0.8        # keep approach targets this far inside the camera view (CL)
+    # losing sight of things (glare, shadows, behind the object, out of frame)
+    coast: float = 0.8              # s to keep driving on a car's last-seen (predicted) position
+    object_hold: float = 3.0        # s to keep using the object's last-seen position
+    recover: float = 12.0           # then: s of search moves (undo last move, turn on the spot)
+    edge_learn: float = 1.2         # lost this close to the picture edge (CL) -> keep away from there
     # motion + delays, used to predict where each car is NOW from the commands
     # sent since the camera frame was taken (without this, cars overshoot turns)
     turn_rate: float = 3.0          # rad/s while rotating or arcing (car check measures it)
@@ -102,11 +106,21 @@ class PushController:
         self.p = params
         self.reset()
 
+        self.bounds: Optional[ViewBounds] = None             # usable picture area (set by DemoBrain)
+
     def reset(self) -> None:
         self.mode = ["approach"] * self.n
         self.slots: dict[int, float] = {}
         self._active: Optional[frozenset] = None
-        self._hist = [deque(maxlen=16) for _ in range(self.n)]   # (t_effective, action)
+        self._hist = [deque(maxlen=24) for _ in range(self.n)]   # (t_effective, logical action)
+
+    def last_logical(self, i: int) -> Optional[int]:
+        return self._hist[i][-1][1] if self._hist[i] else None
+
+    def clamp(self, x: float, y: float, L: float) -> Point:
+        """Keep a target inside the usable picture area."""
+        b = self.bounds or ViewBounds(Rectifier(), self.p.edge_margin * L, [0.0] * 4)
+        return b.clamp(x, y)
 
     def _predict(self, i: int, x: float, y: float, h: float, t_from: float, t_to: float,
                  L: float) -> tuple[float, float, float]:
@@ -128,19 +142,27 @@ class PushController:
 
     # ------------------------------------------------------------------
     def step(self, robots: Sequence[Optional[Pose]], obj: Optional[Point], goal: Point,
-             unit: Optional[float], now: Optional[float] = None,
-             frame_t: Optional[float] = None) -> tuple[list[Optional[int]], dict]:
+             unit: Optional[float], now: Optional[float] = None, obs_t=None,
+             override: Optional[dict] = None) -> tuple[list[Optional[int]], dict]:
         """robots[i] = Pose or None (not seen); obj = object centre; unit = 1 CL
-        in view units. With `now` and `frame_t` (packet arrival time) each car's
-        pose is predicted forward to when the new command takes effect.
+        in floor units. obs_t = when each pose was observed (one time for all,
+        or a list per car); with `now` each car's pose is predicted forward to
+        when the new command takes effect. override = {car: logical action}
+        replaces the plan for those cars (used for recovery).
         Returns (actions, info); action None = stop ('x')."""
-        actions, info = self._step(robots, obj, goal, unit, now, frame_t)
+        if obs_t is not None and not isinstance(obs_t, (list, tuple)):
+            obs_t = [obs_t] * self.n
+        actions, info = self._step(robots, obj, goal, unit, now, obs_t)
+        for i, a in (override or {}).items():
+            info["logical"][i] = a
+            actions[i] = FLIP.get(a, a) if self.p.turn_flip else a
         if now is not None:
-            for i, a in enumerate(actions):
-                self._hist[i].append((now + self.p.cmd_latency, info["logical"][i]))
+            for i in range(self.n):
+                self._hist[i].append((now + self.p.cmd_latency,
+                                      info["logical"][i] if actions[i] is not None else STOP))
         return actions, info
 
-    def _step(self, robots, obj, goal, unit, now, frame_t):
+    def _step(self, robots, obj, goal, unit, now, obs_t):
         p, n = self.p, self.n
         robots = list(robots[:n]) + [None] * (n - len(robots))
         actions: list[Optional[int]] = [None] * n
@@ -184,12 +206,12 @@ class PushController:
                 continue
             off = self.slots.get(i, 0.0) * L
             hd = r.heading + p.heading_offset.get(i, 0.0)
-            if now is not None and frame_t is not None:
-                rx, ry, hd = self._predict(i, r.x, r.y, hd, frame_t - p.cam_latency,
+            if now is not None and obs_t is not None and obs_t[i] is not None:
+                rx, ry, hd = self._predict(i, r.x, r.y, hd, obs_t[i] - p.cam_latency,
                                            now + p.cmd_latency, L)
                 r = Pose(rx, ry, hd, r.length)
             cx, cy = ox - dx * push_back * L + px * off, oy - dy * push_back * L + py * off
-            sx, sy = cx - dx * p.stage * L, cy - dy * p.stage * L
+            sx, sy = self._staging(cx, cy, dx, dy, L, info)
             d_contact = math.hypot(r.x - cx, r.y - cy)
             d_stage = math.hypot(r.x - sx, r.y - sy)
 
@@ -206,19 +228,9 @@ class PushController:
                 elif abs(wrap(goal_dir - hd)) < math.radians(p.align_deg):
                     mode = "push"
 
-            m = p.edge_margin * L
-            x0, y0, x1, y1 = p.view
-            csx, csy = min(max(sx, x0 + m), x1 - m), min(max(sy, y0 + m), y1 - m)
-            if (csx, csy) != (sx, sy):                       # stay where the camera can see
-                info["warning"] = ("Object too close to the edge of the camera view; "
-                                   "staging point limited to the visible area")
-                sx, sy = csx, csy
-                d_stage = math.hypot(r.x - sx, r.y - sy)
-                if self.mode[i] == "approach" and d_stage < p.arrive_tol * L:
-                    mode = "align"
             if mode == "approach":
                 tx, ty = self._waypoint(r, (sx, sy), (ox, oy), clear, L)
-                tx, ty = min(max(tx, x0 + m), x1 - m), min(max(ty, y0 + m), y1 - m)
+                tx, ty = self.clamp(tx, ty, L)
                 a = drive_to(r.x, r.y, hd, tx, ty, p.rotate_deg, p.arc_deg)
             elif mode == "align":
                 tx, ty = sx, sy
@@ -237,6 +249,20 @@ class PushController:
         info["modes"] = list(self.mode)
         info["status"] = f"Object {dist / L:.1f} car lengths from goal"
         return actions, info
+
+    def _staging(self, cx: float, cy: float, dx: float, dy: float, L: float, info: dict) -> Point:
+        """Staging point on the push line behind the pushing position (cx, cy):
+        the full run-up if the camera can see it, otherwise the longest run-up
+        that it can; only if even the pushing position is out of view is the
+        point moved sideways (and pushing from there is unlikely to work)."""
+        for f in (1.0, 0.75, 0.5, 0.3, 0.15, 0.0):
+            sx, sy = cx - dx * self.p.stage * f * L, cy - dy * self.p.stage * f * L
+            if self.clamp(sx, sy, L) == (sx, sy):
+                if f < 1.0:
+                    info["warning"] = "Object near the edge of the camera view; shorter run-up"
+                return sx, sy
+        info["warning"] = "Object too close to the edge of the camera view; cars cannot get behind it"
+        return self.clamp(cx - dx * self.p.stage * L, cy - dy * self.p.stage * L, L)
 
     # ------------------------------------------------------------------
     def _waypoint(self, r: Pose, stage: Point, o: Point, clear: float, L: float) -> Point:
@@ -277,27 +303,166 @@ class PushController:
 
 
 class DemoBrain:
-    """Freshness checks + controller + 'held at the goal' detection.
-    Shared by the live runner and the fast simulator."""
+    """Everything between the tracker and the cars, shared by the live runner
+    and the fast simulator:
+      * keeps each car's and the object's LAST-SEEN position: a car that drops
+        out of tracking for up to `coast` s (glare, shadow, behind the object)
+        keeps going on its predicted position instead of stopping;
+      * a car lost for longer RETRACES its path: the commands it was sent since
+        it was last seen are played back in reverse, which returns it to where
+        the camera last saw it; then it turns on the spot in steps (changing how
+        its marker looks), pausing after each so the camera can find it. Its
+        movement is bounded by what it did while unseen, so it cannot wander off;
+      * learns where the trackable area ends: a car lost near an edge of the
+        picture moves that edge's keep-out line inward (kept across runs if the
+        same `insets` list is passed in);
+      * the goal is given in IMAGE coordinates and re-mapped through the
+        tracker's current perspective correction every step;
+      * 'held at the goal' detection.
+    """
 
-    def __init__(self, n_cars: int, params: PushParams, goal: Point,
-                 max_age: float = 0.4, done_hold: float = 1.0) -> None:
+    def __init__(self, n_cars: int, params: PushParams, goal_img: Point,
+                 max_age: float = 0.4, done_hold: float = 1.0,
+                 insets: Optional[list] = None) -> None:
         self.n = n_cars
-        self.goal = goal
+        self.goal_img = goal_img
         self.max_age = max_age
         self.done_hold = done_hold
         self.ctrl = PushController(n_cars, params)
+        self.insets = insets if insets is not None else [0.0] * 4   # picture units: bottom, right, top, left
+        self.learned: list[str] = []
+        self._last: list = [None] * n_cars           # (pose, t) of the last sighting
+        self._lost_at: list = [None] * n_cars
+        self._search: list = [None] * n_cars         # search moves for a lost car
+        self._last_obj = None
         self._done_since: Optional[float] = None
 
-    def decide(self, frame: Optional[Frame], unit: Optional[float], now: float):
+    OUTWARD = ((0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0))   # bottom, right, top, left
+
+    def _learn_edge(self, i: int, pose: Pose, bounds: ViewBounds, unit: float) -> None:
+        """Car i just got lost at `pose`. If it was driving toward a nearby
+        picture edge, it left the frame there: keep later targets further from
+        that edge. unit = arrow length in the picture."""
+        last = self.ctrl.last_logical(i)
+        sign = 1.0 if last in (FWD, FWD_L, FWD_R) else -1.0 if last == REV else 0.0
+        if not sign:
+            return                                           # turning/stopped: not an exit
+        hd = pose.heading + self.ctrl.p.heading_offset.get(i, 0.0)
+        u0, v0 = bounds.rect.to_image(pose.x, pose.y)
+        u1, v1 = bounds.rect.to_image(pose.x + 0.01 * math.cos(hd), pose.y + 0.01 * math.sin(hd))
+        mu, mv = (u1 - u0) * sign, (v1 - v0) * sign
+        mn = math.hypot(mu, mv) or 1.0
+        d = bounds.edge_distances(pose.x, pose.y)
+        j = min(range(len(d)), key=d.__getitem__)
+        toward = (mu * self.OUTWARD[j][0] + mv * self.OUTWARD[j][1]) / mn
+        if d[j] < self.ctrl.p.edge_learn * unit and toward > 0.3:
+            want = min(d[j] + 1.0 * unit - self.ctrl.p.edge_margin * unit, 2.0 * unit)
+            if want > self.insets[j]:
+                self.insets[j] = want
+                self.learned.append(f"Tracking lost near the {EDGE_NAMES[j]} edge; "
+                                    "targets kept further from it")
+
+    def _search_plan(self, i: int, t_seen: float, now: float) -> list[tuple[int, float]]:
+        """(action, seconds) moves for a lost car; STOP entries are pauses to look.
+        1. retrace: the commands sent since it was last seen, reversed and inverted
+           (reverse runs at 0.65x forward speed, so it is held longer);
+        2. turn on the spot in steps, about one full turn."""
+        hist = list(self.ctrl._hist[i])
+        segs = []
+        for k, (ts, a) in enumerate(hist):
+            te = hist[k + 1][0] if k + 1 < len(hist) else now
+            lo, hi = max(ts, t_seen - self.ctrl.p.cam_latency), min(te, now)
+            if hi > lo and a not in (STOP, None):
+                segs.append((a, hi - lo))
+        undo: list[tuple[int, float]] = []
+        for a, d in reversed(segs):
+            if a in (FWD, FWD_L, FWD_R):
+                undo.append((REV, d / 0.65))
+            if a in (ROT_L, FWD_L):
+                undo.append((ROT_R, d))
+            elif a in (ROT_R, FWD_R):
+                undo.append((ROT_L, d))
+            elif a == REV:
+                undo.append((FWD, d * 0.65))
+        merged: list[tuple[int, float]] = []
+        for a, d in undo:                                 # join repeats, cap the total
+            if merged and merged[-1][0] == a:
+                merged[-1] = (a, merged[-1][1] + d)
+            else:
+                merged.append((a, d))
+        plan, budget = [], 3.0
+        for a, d in merged:
+            if budget <= 0:
+                break
+            plan.append((a, min(d, budget)))
+            budget -= d
+        turn = ROT_R if segs and segs[-1][0] in (ROT_R, FWD_R) else ROT_L
+        return plan + [(STOP, 0.6)] + [(turn, 0.45), (STOP, 0.6)] * 6
+
+    def _search_action(self, i: int, t: float) -> Optional[int]:
+        for a, d in self._search[i] or []:                # once through, no repeat
+            if t < d:
+                return a
+            t -= d
+        return None
+
+    def decide(self, tracker, now: float):
+        frame, p = tracker.latest, self.ctrl.p
         if frame is None or now - frame.t > self.max_age:
             self.ctrl.reset()
             self._done_since = None
             return [None] * self.n, {"status": "Camera data missing or stale; cars stopped",
-                                     "done": False, "finished": False,
+                                     "done": False, "finished": False, "track": ["-"] * self.n,
                                      "modes": ["-"] * self.n, "targets": [None] * self.n}
-        actions, info = self.ctrl.step(frame.robots, frame.target, self.goal, unit,
-                                       now=now, frame_t=frame.t)
+        unit = tracker.arrow_len
+        img_unit = tracker.img_arrow_len
+        bounds = ViewBounds(tracker.rect, p.edge_margin * (img_unit or 0.07), self.insets)
+        self.ctrl.bounds = bounds
+        robots, obs_t, track, override = [], [], [], {}
+        for i in range(self.n):
+            r = frame.robots[i] if i < len(frame.robots) else None
+            if r is not None:
+                self._last[i], self._lost_at[i] = (r, frame.t), None
+                robots.append(r)
+                obs_t.append(frame.t)
+                track.append("seen")
+                continue
+            if self._last[i] is None:
+                robots.append(None)
+                obs_t.append(None)
+                track.append("not seen")
+                continue
+            pose, t_seen = self._last[i]
+            if frame.t - t_seen <= p.coast:                  # brief dropout: keep going
+                robots.append(pose)
+                obs_t.append(t_seen)
+                track.append("coasting")
+                continue
+            robots.append(None)
+            obs_t.append(None)
+            if self._lost_at[i] is None:
+                self._lost_at[i] = now
+                self._search[i] = self._search_plan(i, t_seen, now)
+                if img_unit:
+                    self._learn_edge(i, pose, bounds, img_unit)
+            a = self._search_action(i, now - self._lost_at[i])
+            if a is not None and now - self._lost_at[i] < p.recover:
+                override[i] = a
+                track.append("searching")
+            else:
+                track.append("lost")
+        obj = frame.target
+        if obj is not None:
+            self._last_obj = (obj, frame.t)
+        elif self._last_obj is not None and frame.t - self._last_obj[1] <= p.object_hold:
+            obj = self._last_obj[0]
+        goal = tracker.to_floor(self.goal_img)
+        actions, info = self.ctrl.step(robots, obj, goal, unit, now=now, obs_t=obs_t,
+                                       override=override)
+        info["track"] = track
+        info["goal"] = goal
+        if self.learned:
+            info["learned"] = list(self.learned)
         if info["done"]:
             self._done_since = self._done_since if self._done_since is not None else now
         else:

@@ -6,10 +6,12 @@ import unittest
 
 import _paths  # noqa: F401
 import protocol
-from controller import (FWD, FWD_L, ROT_L, ROT_R, STOP, PushController, PushParams, drive_to)
+from controller import (FWD, FWD_L, REV, ROT_L, ROT_R, STOP, DemoBrain, PushController,
+                        PushParams, drive_to)
 from runner import DemoRunner
-from scene import Pose, Tracker, byte_to_view, decode_arrow_packet, view_to_byte
-from sim import SimCore, SimWorld, simulate
+from scene import (Pose, Rectifier, Tracker, ViewBounds, byte_to_view, decode_arrow_packet,
+                   view_to_byte)
+from sim import TILTED, SimCore, SimWorld, simulate
 
 # printed by the vision group's `node test_arrow.cjs --packet`: 3 bots, bot 2 hidden
 NODE_PACKET = bytes([3, 32, 42, 70, 116, 255, 255, 200, 116, 87, 116, 255, 255, 183, 116])
@@ -90,15 +92,124 @@ class FastSim(unittest.TestCase):
         sizes = {1: 0.07, 2: 0.12, 3: 0.16, 4: 0.2}
         for n, obj_r in sizes.items():
             for seed in range(5):
-                rng = random.Random(seed)
                 core = SimCore(n, seed=seed, obj_radius=obj_r)
-                while True:
-                    g = (rng.uniform(0.3, core.view_w - 0.3), rng.uniform(0.3, core.view_h - 0.3))
-                    if math.dist(g, core.obj) > 0.45:
-                        break
                 d = 2 * obj_r * 100
-                res = simulate(core, PushParams.from_cm(9, 10, 10, d, d), core.to_view(*g), seconds=150)
+                res = simulate(core, PushParams.from_cm(9, 10, 10, d, d),
+                               core.random_goal(random.Random(seed)), seconds=150)
                 self.assertTrue(res["success"], f"{n} cars, seed {seed}: {res['info'].get('status')}")
+
+    def test_tilted_camera_with_dropouts(self):
+        """Tilted camera, far arrows too small to see, a dark patch, the object
+        hiding cars: still delivers (memory, search moves, learned edges)."""
+        ok = 0
+        for seed in range(6):
+            core = SimCore(1, seed=seed, camera=TILTED, min_arrow_px=14, len_noise=0.06,
+                           dropout=0.03, occlusion=True, dark_zones=[(0.55, 0.45, 1.0, 0.8, 0.3)])
+            res = simulate(core, PushParams.from_cm(9, 10, 10, 14, 14),
+                           core.random_goal(random.Random(1000 + seed)), seconds=150, smooth=3)
+            ok += res["success"]
+        self.assertGreaterEqual(ok, 5)
+
+
+class CameraGeometry(unittest.TestCase):
+    def _sightings(self, camera, n=600, seed=0):
+        rng = random.Random(seed)
+        core = SimCore(1, seed=seed, camera=camera, len_noise=0.06, dropout=0.0)
+        rect = Rectifier()
+        tr = Tracker(rectifier=rect)
+        for _ in range(n):                    # the car at random places and headings
+            core.cars[0] = [*core.to_world(rng.uniform(0.15, 1.18), rng.uniform(0.12, 0.88)),
+                            rng.uniform(-math.pi, math.pi)]
+            tr.on_packet(core.packet(), 0.0)
+        return core, tr
+
+    def test_learns_tilt(self):
+        core, tr = self._sightings(TILTED)
+        rep = tr.recalibrate()
+        self.assertTrue(rep["accepted"], rep)
+        self.assertAlmostEqual(rep["far_vs_near"], TILTED["near"] / TILTED["far"], delta=0.06)
+        # floor distances now match the real floor (up to one scale factor)
+        a, b, c = core.to_view(0.6, 0.2), core.to_view(1.2, 0.2), core.to_view(0.6, 1.1)
+        fa, fb, fc = tr.to_floor(a), tr.to_floor(b), tr.to_floor(c)
+        ratio = math.dist(fa, fc) / math.dist(fa, fb)          # real: 0.9 m / 0.6 m
+        self.assertAlmostEqual(ratio, 1.5, delta=0.12)
+
+    def test_no_tilt_leaves_identity(self):
+        _, tr = self._sightings(None)
+        rep = tr.recalibrate()
+        self.assertFalse(rep["accepted"])
+        self.assertEqual(tr.to_floor((0.3, 0.7)), (0.3, 0.7))
+
+    def test_bounds_are_in_picture_units(self):
+        r = Rectifier()
+        r.theta, r.scale = (0.0, -0.55, 0.81, 0.0), 1.2
+        vb = ViewBounds(r, 0.05, [0.0, 0.0, 0.1, 0.0])
+        x, y = vb.clamp(*r.map(0.6, 0.98))                  # near the top edge
+        self.assertAlmostEqual(r.to_image(x, y)[1], 1 - 0.05 - 0.1, places=6)
+
+
+class LostCars(unittest.TestCase):
+    def _brain(self, n=1):
+        tr = Tracker()
+        return tr, DemoBrain(n, PushParams(), goal_img=(1.1, 0.5))
+
+    @staticmethod
+    def _pkt(car=None, target=(0.6, 0.5)):
+        from scene import view_to_byte as vb
+        t = list(vb(*target)) if target else [255, 255]
+        if car is None:
+            return bytes([1, *t, 255, 255, 255, 255])
+        (x, y, h), L = car, 0.07
+        r = vb(x - math.cos(h) * L / 2, y - math.sin(h) * L / 2)
+        f = vb(x + math.cos(h) * L / 2, y + math.sin(h) * L / 2)
+        return bytes([1, *t, *r, *f])
+
+    def test_coasts_through_short_dropout_then_searches(self):
+        tr, brain = self._brain()
+        tr.on_packet(self._pkt((0.2, 0.5, 0.0)), 0.0)
+        a0, info = brain.decide(tr, 0.0)
+        self.assertEqual(info["track"], ["seen"])
+        tr.on_packet(self._pkt(None), 0.3)                  # car not seen for 0.3 s
+        a1, info = brain.decide(tr, 0.3)
+        self.assertEqual(info["track"], ["coasting"])
+        self.assertIsNotNone(a1[0])                          # keeps going, doesn't stop
+        tr.on_packet(self._pkt(None), 1.5)                  # gone for 1.5 s
+        a2, info = brain.decide(tr, 1.5)
+        self.assertEqual(info["track"], ["searching"])
+        self.assertIsNotNone(a2[0])                          # retracing / turning / pausing
+
+    def test_object_position_held(self):
+        tr, brain = self._brain()
+        tr.on_packet(self._pkt((0.2, 0.5, 0.0)), 0.0)
+        brain.decide(tr, 0.0)
+        tr.on_packet(self._pkt((0.2, 0.5, 0.0), target=None), 1.0)   # object hidden
+        a, info = brain.decide(tr, 1.0)
+        self.assertNotEqual(info["status"], "Object not detected")
+        self.assertIsNotNone(a[0])
+
+    def test_edge_learned_only_when_driving_out(self):
+        tr, brain = self._brain()
+        tr.on_packet(self._pkt((0.7, 0.96, math.pi / 2)), 0.0)        # near top, facing up
+        brain.decide(tr, 0.0)
+        brain.ctrl._hist[0].append((0.0, FWD))                       # it was driving forward
+        tr.on_packet(self._pkt(None), 1.2)
+        brain.decide(tr, 1.2)
+        self.assertGreater(brain.insets[2], 0.0)                     # top edge learned
+        tr2, brain2 = self._brain()
+        tr2.on_packet(self._pkt((0.7, 0.96, math.pi / 2)), 0.0)
+        brain2.decide(tr2, 0.0)
+        brain2.ctrl._hist[0].append((0.0, ROT_L))                    # it was only turning
+        tr2.on_packet(self._pkt(None), 1.2)
+        brain2.decide(tr2, 1.2)
+        self.assertEqual(brain2.insets, [0.0] * 4)
+
+    def test_shorter_run_up_near_edge(self):
+        c = PushController(1, PushParams())
+        # object near the left edge, goal to the right: full run-up would leave the picture
+        a, info = c.step([Pose(0.5, 0.2, 0.0, 0.07)], (0.17, 0.5), (1.1, 0.5), 0.07)
+        self.assertIn("shorter run-up", info.get("warning", ""))
+        sx = info["targets"][0][0]
+        self.assertGreater(sx, 0.0)
 
 
 def realtime(core: SimCore, coro_fn, swap_ids=False):
@@ -146,6 +257,16 @@ class RealTimeSim(unittest.TestCase):
                        lambda r, c: r.check_car(0), swap_ids=True)
         self.assertFalse(rep["ok"])
         self.assertIn("NAMES order", rep["problems"][0])
+
+    def test_calibration_drive_learns_tilt(self):
+        core = SimCore(1, seed=3, camera=TILTED, len_noise=0.06, dropout=0.0,
+                       cars=[(0.9, 0.5, 0.0)], obj=(0.2, 1.2))
+
+        async def go(r, c):
+            return await r.calibrate_camera()
+        rep = realtime(core, go)
+        self.assertTrue(rep["accepted"], rep)
+        self.assertAlmostEqual(rep["far_vs_near"], TILTED["near"] / TILTED["far"], delta=0.08)
 
     def test_short_run_succeeds(self):
         core = SimCore(1, seed=2, cars=[(0.3, 0.6, 0.0)], obj=(0.6, 0.6))

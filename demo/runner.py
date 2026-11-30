@@ -5,8 +5,13 @@ cars (links.BleDirectLink + phone) or the simulator (sim.SimWorld).
     runner = DemoRunner(link, tracker, params)
     await runner.wait_for_camera()
     report = await runner.check_car(0)       # right car? turns the right way? arrow forward?
+    cal = await runner.calibrate_camera()    # learn the camera's tilt from a short drive
     goal = await runner.teach_goal()         # put the Target marker at the destination
     result = await runner.run(goal)          # push until the object is held at the goal
+
+Positions handed to the controller are FLOOR coordinates (perspective removed
+once calibrated); the goal is stored in IMAGE coordinates so it stays put if
+the calibration is refined later.
 """
 from __future__ import annotations
 
@@ -18,7 +23,7 @@ from typing import Callable, Optional
 
 import _paths  # noqa: F401
 import protocol
-from controller import FWD, ROT_L, DemoBrain, PushParams, wrap
+from controller import FLIP, FWD, ROT_L, DemoBrain, PushParams, drive_to, wrap
 from scene import Frame, Tracker
 
 PERIOD = 0.14          # command cadence, same as the trained policy's step
@@ -30,6 +35,7 @@ class DemoRunner:
         self.n = link.n_bots
         self.seq = int(time.time()) % protocol.SEQ_MOD
         self.log: list[dict] = []
+        self.edge_insets = [0.0] * 4           # learned keep-out per picture edge, kept all session
         self._stop_requested = False
         self._update_task: Optional[asyncio.Task] = None
 
@@ -88,13 +94,70 @@ class DemoRunner:
                 cars[i] = (sum(p.x for p in poses) / len(poses), sum(p.y for p in poses) / len(poses),
                            math.atan2(sum(math.sin(p.heading) for p in poses),
                                       sum(math.cos(p.heading) for p in poses)))
-        tg = [f.target for f in frames if f.target is not None]
-        target = (sum(t[0] for t in tg) / len(tg), sum(t[1] for t in tg) / len(tg)) if tg else None
-        return {"cars": cars, "target": target, "frames": len(frames)}
+        mean = lambda pts: (sum(t[0] for t in pts) / len(pts), sum(t[1] for t in pts) / len(pts)) if pts else None
+        return {"cars": cars, "frames": len(frames),
+                "target": mean([f.target for f in frames if f.target is not None]),
+                "img_target": mean([f.img_target for f in frames if f.img_target is not None])}
 
     async def teach_goal(self, seconds: float = 1.5) -> Optional[tuple[float, float]]:
-        """Average position of the Target marker = the destination."""
-        return (await self.snapshot(seconds))["target"]
+        """Average position of the Target marker = the destination (IMAGE coordinates)."""
+        return (await self.snapshot(seconds))["img_target"]
+
+    # -- camera calibration --------------------------------------------------
+    CAL_POINTS = [(0.42, 0.28), (0.92, 0.28), (0.92, 0.62), (0.42, 0.62), (0.67, 0.45)]
+
+    async def _drive_to(self, i: int, target_img, timeout: float) -> bool:
+        """Drive car i to a point given in IMAGE coordinates; False if it is lost or slow."""
+        t_end = time.monotonic() + timeout
+        t_next, last_seen = time.monotonic(), time.monotonic()
+        while time.monotonic() < t_end:
+            f = self.tracker.latest
+            r = f.robots[i] if f is not None and i < len(f.robots) else None
+            unit = self.tracker.arrow_len or 0.07
+            acts = [0] * self.n
+            if r is None:
+                if time.monotonic() - last_seen > 1.0:
+                    await self.send(acts)
+                    return False
+            else:
+                last_seen = time.monotonic()
+                tx, ty = self.tracker.to_floor(target_img)
+                if math.hypot(tx - r.x, ty - r.y) < 0.6 * unit:
+                    await self.send(acts)
+                    return True
+                a = drive_to(r.x, r.y, r.heading + self.params.heading_offset.get(i, 0.0),
+                             tx, ty, self.params.rotate_deg, self.params.arc_deg)
+                acts[i] = FLIP.get(a, a) if self.params.turn_flip else a
+            await self.send(acts)
+            t_next += self.period
+            await asyncio.sleep(max(0.0, t_next - time.monotonic()))
+        await self.send([0] * self.n)
+        return False
+
+    async def calibrate_camera(self, cars=None, points=None, on_progress=None,
+                               timeout_per_point: float = 8.0) -> dict:
+        """Learn the camera's tilt. Each car drives to a few points spread over
+        the picture and turns a full circle at each, so its (known, constant)
+        arrow length is seen at many places and in every direction; then the
+        perspective is fitted from all sightings. Needs the whole picture clear."""
+        pts = points or self.CAL_POINTS
+        spin = 2 * math.pi / max(self.params.turn_rate, 0.5)
+        for i in (range(self.n) if cars is None else cars):
+            seen = await self.snapshot(0.6)
+            if i not in seen["cars"]:
+                if on_progress:
+                    on_progress(f"car {i}: marker not visible; skipped")
+                continue
+            for k in range(len(pts)):
+                target = pts[(k + i) % len(pts)]              # cars start at different points
+                reached = await self._drive_to(i, target, timeout_per_point)
+                if on_progress:
+                    on_progress(f"car {i}: point {k + 1}/{len(pts)} {'reached' if reached else 'skipped'}")
+                acts = [0] * self.n
+                acts[i] = FLIP.get(ROT_L, ROT_L) if self.params.turn_flip else ROT_L
+                await self.hold(acts, spin)
+        await self.stop_cars()
+        return self.tracker.recalibrate()
 
     # -- per-car check -------------------------------------------------------
     async def check_car(self, i: int, arrow_cm: Optional[float] = None) -> dict:
@@ -186,13 +249,13 @@ class DemoRunner:
     # -- the demo ------------------------------------------------------------
     async def run(self, goal: tuple[float, float], seconds: float = 180.0,
                   on_update: Optional[Callable] = None, update_every: float = 0.5) -> dict:
-        """Push the object to `goal` (view units) until it is held there,
+        """Push the object to `goal` (IMAGE coordinates) until it is held there,
         `seconds` pass, or request_stop(). Always stops the cars at the end.
         on_update(runner, frame, info) is called ~every update_every s; it may
         be async and is run in the background so it never delays commands."""
         self._stop_requested = False
         self.log = []
-        brain = DemoBrain(self.n, self.params, goal)
+        brain = DemoBrain(self.n, self.params, goal, insets=self.edge_insets)
         t0 = time.monotonic()
         t_next, last_upd = t0, -math.inf
         info: dict = {}
@@ -206,7 +269,7 @@ class DemoRunner:
                 if now - t0 > seconds:
                     break
                 frame = self.tracker.latest
-                actions, info = brain.decide(frame, self.tracker.arrow_len, now)
+                actions, info = brain.decide(self.tracker, now)
                 await self.send(actions)
                 self.log.append({
                     "t": round(now - t0, 3),
@@ -214,6 +277,7 @@ class DemoRunner:
                              else (frame.robots[i].x, frame.robots[i].y, frame.robots[i].heading)
                              for i in range(self.n)],
                     "target": None if frame is None else frame.target,
+                    "goal": info.get("goal"), "track": list(info.get("track", [])),
                     "actions": list(actions), "modes": list(info.get("modes", [])),
                     "status": info.get("status", "")})
                 if on_update and now - last_upd >= update_every:
@@ -228,7 +292,10 @@ class DemoRunner:
             await self.stop_cars()
         result.update(seconds=round(time.monotonic() - t0, 1), steps=len(self.log),
                       last_status=info.get("status", ""))
-        if on_update:
+        if on_update:                                  # final picture: always shown
+            if self._update_task is not None and not self._update_task.done():
+                await self._update_task
+            self._update_task = None
             self._schedule_update(on_update, self.tracker.latest, {**info, "result": result})
             if self._update_task:
                 await self._update_task
