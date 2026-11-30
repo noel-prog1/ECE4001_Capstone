@@ -6,7 +6,9 @@
    on the phone itself        central role: 3 micro:bits             same for all ─▶ Cutebot 2
 ```
 
-The laptop holds **four Bluetooth connections at once**: the phone, plus one per car. This laptop's Intel adapter supports both roles at the same time. Every car runs the same firmware.
+The laptop holds one Bluetooth connection to the phone plus one per car (**1 to 4 cars**). Command lines carry one slot per car, e.g. `C12:1` for one car or `C12:154` for three. Cars flashed before this change only accept exactly 3 slots, so **re-flash** them.
+
+For the full camera → controller → cars demo, see [`../demo/`](../demo/README.md). This laptop's Intel adapter supports both roles at the same time. Every car runs the same firmware.
 
 ## Files
 

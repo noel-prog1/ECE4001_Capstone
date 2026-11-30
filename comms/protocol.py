@@ -5,17 +5,19 @@ The laptop holds one BLE connection per micro:bit (laptop_hub.py). Every line
 is <= 19 characters, so it fits one 20-byte BLE write with its newline.
 
 Laptop -> one bot
-    I<id>                 assign robot ID 0..2. Sent right after every (re)connect;
+    I<id>                 assign robot ID 0..9. Sent right after every (re)connect;
                           the laptop decides which micro:bit is which from its
                           name. A bot with no ID ignores commands and pings, so a
                           rebooted car can never drive with the wrong ID.
 
 Laptop -> all bots
-    C<seq>:<a0><a1><a2>   one command line, the same for all three bots.
+    C<seq>:<a0>..<aN-1>   one command line, the same for every bot; one slot per
+                          robot, 1..MAX_BOTS slots (any number of cars).
                           seq  = 0..65535, wraps around.
-                          a<i> = action digit 0..6 for bot i, or 'x' when the
-                                 camera host said tracking is invalid (stop).
+                          a<i> = action digit 0..6 for bot i, or 'x' when
+                                 tracking is invalid (stop).
                           e.g. "C1042:15x"  bot0 forward, bot1 fwd-right, bot2 stop
+                               "C1043:1"    one car: bot0 forward
     S                     emergency stop: every bot stops at once, no seq check.
     P<id>:<n>             ping bot <id> (n = 0..65535).
 
@@ -24,7 +26,7 @@ Bots -> laptop
 
 Bot rules (implemented in firmware/cutebot_ble.ts, mirrored by BotReceiver below):
   * stop and forget its ID when the BLE link drops;
-  * read only its own slot a<BOT_ID>;
+  * read only its own slot a<BOT_ID>; stop if the line has no slot for it;
   * accept a command only if seq is newer than the last one (mod 65536),
     except after SESSION_RESET_MS of silence, when any seq starts a new session
     (this handles a laptop restart);
@@ -39,7 +41,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
-N_BOTS = 3
+N_BOTS = 3                # CameraHost (the trained policy) is fixed at 3 robots
+MAX_BOTS = 10             # one-digit IDs; "C65535:" + 10 slots = 17 chars
 SEQ_MOD = 65536
 MAX_LINE = 19
 INVALID = "x"
@@ -57,8 +60,8 @@ SESSION_RESET_MS = 1000   # silence after which any seq starts a new session
 
 def encode_actions(seq: int, actions: Sequence[Optional[int]]) -> str:
     """actions[i] = 0..6, or None for 'tracking invalid' -> 'x'."""
-    if len(actions) != N_BOTS:
-        raise ValueError(f"need {N_BOTS} actions, got {len(actions)}")
+    if not 1 <= len(actions) <= MAX_BOTS:
+        raise ValueError(f"need 1..{MAX_BOTS} actions, got {len(actions)}")
     slots = []
     for a in actions:
         if a is None:
@@ -71,15 +74,15 @@ def encode_actions(seq: int, actions: Sequence[Optional[int]]) -> str:
 
 
 def encode_host_packets(packets: Sequence[dict]) -> str:
-    """Turn the 3 dicts returned by CameraHost.dispatch() into one line."""
+    """Turn the dicts returned by CameraHost.dispatch() into one line."""
     by_id = {p["robot_id"]: p for p in packets}
-    if sorted(by_id) != list(range(N_BOTS)):
-        raise ValueError("expected one packet per robot id 0..2")
+    if sorted(by_id) != list(range(len(packets))):
+        raise ValueError("expected one packet per robot id 0..n-1")
     seqs = {p["sequence"] for p in packets}
     if len(seqs) != 1:
         raise ValueError("packets from one dispatch() share a sequence number")
     actions = [by_id[i]["action"] if by_id[i].get("tracking_valid") else None
-               for i in range(N_BOTS)]
+               for i in range(len(by_id))]
     return encode_actions(seqs.pop(), actions)
 
 
@@ -88,7 +91,7 @@ def encode_ping(bot_id: int, n: int) -> str:
 
 
 def encode_assign(bot_id: int) -> str:
-    if not 0 <= bot_id < N_BOTS:
+    if not 0 <= bot_id < MAX_BOTS:
         raise ValueError(f"bad robot id {bot_id}")
     return f"I{bot_id}"
 
@@ -110,7 +113,8 @@ def parse_command(line: str) -> Optional[Command]:
     if not line.startswith("C"):
         return None
     head, sep, slots = line[1:].partition(":")
-    if not sep or len(slots) != N_BOTS or not head.isdigit() or int(head) >= SEQ_MOD:
+    if (not sep or not 1 <= len(slots) <= MAX_BOTS or not head.isdigit()
+            or int(head) >= SEQ_MOD):
         return None
     actions: list[Optional[int]] = []
     for ch in slots:
@@ -163,7 +167,7 @@ class BotReceiver:
         if line == STOP_ALL:
             self._set(now_ms, 0)
             return None
-        if len(line) == 2 and line[0] == "I" and line[1] in "012":
+        if len(line) == 2 and line[0] == "I" and line[1].isdigit():
             self._set(now_ms, 0)
             self.bot_id = int(line[1])
             return None
@@ -179,7 +183,7 @@ class BotReceiver:
             return None                   # duplicate or out of order
         self.last_seq = cmd.seq
         self.last_cmd_ms = now_ms
-        a = cmd.actions[self.bot_id]
+        a = cmd.actions[self.bot_id] if self.bot_id < len(cmd.actions) else None
         self._set(now_ms, 0 if a is None else a)
         return None
 

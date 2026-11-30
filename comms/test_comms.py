@@ -29,7 +29,8 @@ class Encoding(unittest.TestCase):
         self.assertEqual(P.encode_host_packets(pk), "C9:1x5")
 
     def test_rejects_malformed(self):
-        for bad in ["C12", "C1:99", "C1:0000", "Cabc:000", "C1:7xx", "C:000", "C70000:000", "X1:000"]:
+        for bad in ["C12", "C1:", "C1:99", "C1:" + "0" * 11, "Cabc:000", "C1:7xx", "C:000",
+                    "C70000:000", "X1:000"]:
             self.assertIsNone(P.parse_command(bad), bad)
         with self.assertRaises(ValueError):
             P.encode_actions(1, [7, 0, 0])
@@ -70,6 +71,18 @@ class Receiver(unittest.TestCase):
         self.assertEqual(self.bot.action, 1)
         self.bot.tick(P.CMD_TIMEOUT_MS + 10)
         self.assertEqual(self.bot.action, 0)
+
+    def test_any_number_of_cars(self):
+        self.assertEqual(P.encode_actions(5, [4]), "C5:4")
+        self.assertEqual(P.parse_command("C5:4").actions, [4])
+        solo = P.BotReceiver(bot_id=0)
+        solo.handle("C5:4", 0)
+        self.assertEqual(solo.action, 4)
+        self.bot.handle("C6:4", 10)             # bot 1 has no slot in a 1-car line
+        self.assertEqual(self.bot.action, 0)
+        five = P.BotReceiver(bot_id=4)
+        five.handle("C7:00005", 0)
+        self.assertEqual(five.action, 5)
 
     def test_unassigned_never_moves(self):
         bot = P.BotReceiver()
@@ -174,8 +187,12 @@ class BleDirect(unittest.TestCase):
         self.assertTrue(zavog.connected)
         self.assertEqual(zavog.sent, ["I2", "I2", "S"])
 
+    def test_one_car(self):
+        link = links.BleDirectLink(["guvop"], hub_cls=FakeHub)
+        self.assertEqual(link.n_bots, 1)
+
     def test_bad_names_rejected(self):
-        for names in (["a", "b"], ["a", "a", "b"], None):
+        for names in ([], ["a", "a", "b"], None, ["a", "b", "c", "d", "e"]):
             with self.assertRaises(ValueError):
                 links.BleDirectLink(names, hub_cls=FakeHub)
 

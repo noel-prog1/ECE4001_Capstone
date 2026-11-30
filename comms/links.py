@@ -3,6 +3,7 @@ links.py - laptop -> Cutebot transports.
 
     link = SimLink()                                   # no hardware: fake bots
     link = BleDirectLink(["tuzov", "gatep", "zavog"])  # robot 0, 1, 2 by micro:bit name
+    link = BleDirectLink(["guvop"])                    # any number of cars, 1..4
 
     await link.start()
     link.add_listener(lambda line: print("bot said", line))
@@ -24,10 +25,13 @@ import protocol
 
 log = logging.getLogger("links")
 Listener = Callable[[str], None]
+MAX_CARS = 4   # the phone camera packet carries at most 4 robots
 
 
 class Link:
     """Base class: fan incoming bot lines out to listeners."""
+
+    n_bots: int = 0                                  # robots this link addresses
 
     def __init__(self) -> None:
         self._listeners: list[Listener] = []
@@ -59,10 +63,11 @@ class SimLink(Link):
     latency, jitter and packet loss. Note: on Windows asyncio timers have
     ~15 ms granularity, so simulated round trips read longer than configured."""
 
-    def __init__(self, latency_ms: float = 8.0, jitter_ms: float = 4.0,
+    def __init__(self, n_bots: int = 3, latency_ms: float = 8.0, jitter_ms: float = 4.0,
                  loss: float = 0.0, seed: Optional[int] = None) -> None:
         super().__init__()
-        self.bots = [protocol.BotReceiver() for _ in range(protocol.N_BOTS)]
+        self.n_bots = n_bots
+        self.bots = [protocol.BotReceiver() for _ in range(n_bots)]
         self.latency_ms, self.jitter_ms, self.loss = latency_ms, jitter_ms, loss
         self._rng = random.Random(seed)
         self._watchdog: Optional[asyncio.Task] = None
@@ -112,7 +117,7 @@ class BleDirectLink(Link):
     """One BLE connection per micro:bit through laptop_hub.Hub.
 
     `names` are the micro:bits' 5-letter names IN ROBOT ID ORDER (robot 0
-    first). That list is the single place the camera's robot IDs are tied to
+    first), 1..4 of them. That list is the single place the camera's robot IDs are tied to
     physical cars: after every connect or reconnect the car is sent "I<id>"
     for its name, so a rebooted car can't drive with a stale ID.
 
@@ -125,8 +130,9 @@ class BleDirectLink(Link):
                  retry_s: float = 1.0, hub_cls=None) -> None:
         super().__init__()
         self.names = [n.lower() for n in names or []]
-        if len(self.names) != protocol.N_BOTS or len(set(self.names)) != protocol.N_BOTS:
-            raise ValueError(f"give {protocol.N_BOTS} distinct micro:bit names, robot 0 first")
+        if not 1 <= len(self.names) <= MAX_CARS or len(set(self.names)) != len(self.names):
+            raise ValueError(f"give 1..{MAX_CARS} distinct micro:bit names, robot 0 first")
+        self.n_bots = len(self.names)
         if hub_cls is None:
             try:
                 from laptop_hub import Hub as hub_cls
@@ -135,7 +141,7 @@ class BleDirectLink(Link):
         self.hub = hub_cls(on_camera=on_camera,
                            on_bot_message=lambda _bot, line: self._emit(line),
                            on_bot_disconnect=self._on_drop,
-                           names=list(names), max_bots=protocol.N_BOTS,
+                           names=list(names), max_bots=self.n_bots,
                            scan_seconds=scan_seconds)
         self.retry_s = retry_s
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -195,7 +201,7 @@ class BleDirectLink(Link):
 
     async def send_line(self, line: str) -> None:
         delivered = await self.hub.send("all", line)
-        if delivered < protocol.N_BOTS:
+        if delivered < self.n_bots:
             log.debug("line %r reached %d bot(s)", line, delivered)
 
     async def stop(self) -> None:

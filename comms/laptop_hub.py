@@ -88,10 +88,13 @@ log = logging.getLogger("hub")
 # 1. CONSTANTS
 # --------------------------------------------------------------------------
 
-# Nordic UART Service (fixed by the micro:bit firmware). Names are from the
-# micro:bit's point of view: we WRITE to RX and receive NOTIFICATIONS from TX.
-UART_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"   # laptop -> micro:bit
-UART_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"   # micro:bit -> laptop
+# Nordic UART Service. The micro:bit's implementation SWAPS the two
+# characteristic UUIDs relative to Nordic's (its 0002 sends with INDICATE, its
+# 0003 receives writes), so BotLink picks each characteristic by its
+# properties instead of trusting these UUIDs.
+UART_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+UART_RX_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"   # Nordic: laptop -> device
+UART_TX_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"   # Nordic: device -> laptop
 
 # Custom service/characteristic for the phone. Must equal phone_camera.html.
 PHONE_SERVICE_UUID = "12345678-1234-5678-1234-56789abcdef0"
@@ -185,12 +188,41 @@ class BotLink:
         self._on_disconnect_cb = on_disconnect
         self._rx_buffer = bytearray()         # partial line received from the bot
         self._write_lock = asyncio.Lock()     # one write at a time per bot
+        self._write_char = None               # chosen in connect()
+        self._write_response = False
         self.client = BleakClient(device, disconnected_callback=self._handle_disconnect)
+
+    def _pick_uart_chars(self):
+        """Return (char to write to, char to subscribe to) by property, so both
+        the Nordic and the micro:bit UUID assignments work."""
+        svc = self.client.services.get_service(UART_SERVICE_UUID)
+        if svc is None:
+            raise RuntimeError("no UART service - is bluetooth.startUartService() in the firmware?")
+        props = lambda c: set(c.properties)
+        incoming = next((c for c in svc.characteristics if props(c) & {"notify", "indicate"}), None)
+        outgoing = next((c for c in svc.characteristics
+                         if props(c) & {"write", "write-without-response"}), None)
+        if incoming is None or outgoing is None:
+            found = {c.uuid: c.properties for c in svc.characteristics}
+            raise RuntimeError(f"unexpected UART characteristics: {found}")
+        return outgoing, incoming
 
     async def connect(self) -> None:
         """Open the connection and subscribe to the bot's outgoing data."""
         await self.client.connect()
-        await self.client.start_notify(UART_TX_UUID, self._handle_notify)
+        try:
+            outgoing, incoming = self._pick_uart_chars()
+            # Without-response is faster; fall back if the device only allows write.
+            self._write_response = "write-without-response" not in outgoing.properties
+            self._write_char = outgoing
+            self._rx_buffer = bytearray()
+            await self.client.start_notify(incoming, self._handle_notify)   # notify or indicate
+        except Exception:
+            await self.disconnect()           # don't leave a half-open link behind
+            raise
+        log.info("%s: writing to %s%s, listening on %s (%s)", self.name,
+                 outgoing.uuid[4:8], "" if not self._write_response else " (with response)",
+                 incoming.uuid[4:8], "/".join(incoming.properties))
         self.connected = True
 
     async def disconnect(self) -> None:
@@ -224,9 +256,10 @@ class BotLink:
             return False
         async with self._write_lock:
             try:
-                # response=False -> "write without response": lower latency.
+                # without response (when allowed) -> lower latency.
                 await self.client.write_gatt_char(
-                    UART_RX_UUID, (text + "\n").encode("ascii"), response=False)
+                    self._write_char, (text + "\n").encode("ascii"),
+                    response=self._write_response)
                 return True
             except Exception as exc:          # noqa: BLE001
                 log.warning("send to bot %d failed: %s", self.index, exc)
@@ -272,8 +305,10 @@ class WinRTPhoneLink:
         if made.error != BluetoothError.SUCCESS:
             raise RuntimeError(f"cannot create phone characteristic: {made.error!r}")
         self._char = made.characteristic
-        self._tokens.append(self._char.add_write_requested(self._on_write_requested))
-        self._tokens.append(self._provider.add_advertisement_status_changed(self._on_adv_status))
+        self._tokens = [
+            ("char", self._char.add_write_requested(self._on_write_requested)),
+            ("provider", self._provider.add_advertisement_status_changed(self._on_adv_status)),
+        ]
 
         adv = GattServiceProviderAdvertisingParameters()
         adv.is_discoverable = True                    # puts the service UUID in the advert
@@ -307,11 +342,28 @@ class WinRTPhoneLink:
             deferral.complete()
 
     async def stop(self) -> None:
-        if self._provider is not None:
+        """Stop advertising AND release the service. Stopping advertising alone
+        leaves the service published, so a phone that is (re)connected can keep
+        writing to this old copy instead of a new Hub's."""
+        if self._provider is None:
+            return
+        try:
+            self._provider.stop_advertising()
+        except Exception:                             # noqa: BLE001 - best effort
+            pass
+        for kind, token in self._tokens:
             try:
-                self._provider.stop_advertising()
-            except Exception:                         # noqa: BLE001 - best effort
+                if kind == "char":
+                    self._char.remove_write_requested(token)
+                else:
+                    self._provider.remove_advertisement_status_changed(token)
+            except Exception:                         # noqa: BLE001
                 pass
+        self._tokens = []
+        self._char = None
+        self._provider = None                         # last reference: Windows drops the service
+        import gc
+        gc.collect()
 
 
 class BlessPhoneLink:

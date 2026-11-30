@@ -11,10 +11,13 @@
  *   3. Project Settings (gear) -> Bluetooth Pairing -> "No Pairing Required".
  *   4. JavaScript view -> paste this file -> Download.
  *
- * Robot ID: the laptop sends "I0".."I2" after connecting, based on this
+ * Robot ID: the laptop sends "I0".."I9" after connecting, based on this
  * micro:bit's 5-letter name (button B scrolls it - label each car with it).
  * Until it has an ID the car ignores every command, so it can never drive
  * with the wrong ID after a reboot or reconnect.
+ *
+ * Works with any number of cars: a command line carries one slot per car
+ * ("C12:1" for one car, "C12:150" for three); a car with no slot stops.
  *
  * LEDs: "?" = connected, waiting for ID; digit = assigned ID;
  *       X = disconnected; top-right pixel blinks on every accepted command.
@@ -65,7 +68,7 @@ function handleLine(line: string): string {
     if (line == "S") { drive(0); return "" }
     if (line.length == 2 && line.charAt(0) == "I") {          // ID assignment
         const id = line.charCodeAt(1) - 48
-        if (id >= 0 && id <= 2) {
+        if (id >= 0 && id <= 9) {
             drive(0)
             BOT_ID = id
             basic.showNumber(id)
@@ -86,8 +89,8 @@ function handleLine(line: string): string {
         if (num == BOT_ID && isDigits(tail)) return "R" + BOT_ID + ":" + tail
         return ""
     }
-    if (kind != "C" || tail.length != 3 || num > 65535) return ""
-    for (let i = 0; i < 3; i++) {                               // validate all slots
+    if (kind != "C" || tail.length < 1 || tail.length > 10 || num > 65535) return ""
+    for (let i = 0; i < tail.length; i++) {                     // validate all slots
         const c = tail.charCodeAt(i)
         if (!((c >= 48 && c <= 54) || c == 120)) return ""      // '0'..'6' or 'x'
     }
@@ -98,8 +101,11 @@ function handleLine(line: string): string {
     }
     lastSeq = num
     lastCmdMs = now
-    const c = tail.charCodeAt(BOT_ID)
-    const a = c == 120 ? 0 : c - 48                             // 'x' = tracking invalid -> stop
+    let a = 0                                                   // no slot for this car -> stop
+    if (BOT_ID < tail.length) {
+        const c = tail.charCodeAt(BOT_ID)
+        a = c == 120 ? 0 : c - 48                               // 'x' = tracking invalid -> stop
+    }
     if (a != action) drive(a)
     led.toggle(4, 0)
     return ""

@@ -3,9 +3,8 @@
 link_test.py - measure and exercise the laptop -> Cutebot link.
 
     python link_test.py --link sim                            # no hardware
+    python link_test.py --link ble --names guvop              # one car
     python link_test.py --link ble --names tuzov gatep zavog  # robot 0, 1, 2
-
-Use placeholder names (e.g. none1 none2) for cars you are not testing yet.
 
   ping         always: round-trip time per car (one-way ~ RTT/2) and loss.
   --drive      each car rotates left ~1 s in turn (checks the ID -> car
@@ -49,12 +48,12 @@ class Sender:
             await self.send(actions)
             next_t += PERIOD_S
             await asyncio.sleep(max(0.0, next_t - time.perf_counter()))
-        await self.send([0, 0, 0])
+        await self.send([0] * len(actions))
 
 
 def make_link(args, on_camera=None) -> links.Link:
     if args.link == "sim":
-        return links.SimLink(latency_ms=args.sim_latency, jitter_ms=args.sim_latency / 2,
+        return links.SimLink(n_bots=args.sim_bots, latency_ms=args.sim_latency, jitter_ms=args.sim_latency / 2,
                              loss=args.sim_loss, seed=1)
     return links.BleDirectLink(names=args.names, scan_seconds=args.scan, on_camera=on_camera)
 
@@ -64,7 +63,7 @@ async def ping_all(link: links.Link, count: int) -> dict:
     pinger = links.Pinger(link)
     results = {}
     print(f"\nping: {count} per car")
-    for bot in range(protocol.N_BOTS):
+    for bot in range(link.n_bots):
         rtts, sent = [], 0
         for _ in range(count):
             rtt = await pinger.ping(bot)
@@ -94,17 +93,18 @@ async def ping_all(link: links.Link, count: int) -> dict:
 async def drive_demo(link: links.Link) -> None:
     s = Sender(link)
     print("\ndrive: each car rotates left ~1 s in turn, robot 0 first")
-    for bot in range(protocol.N_BOTS):
-        acts = [0, 0, 0]
+    n = link.n_bots
+    for bot in range(n):
+        acts = [0] * n
         acts[bot] = 2
         print(f"  robot {bot} rotating left")
         await s.hold(acts, 1.0)
         await asyncio.sleep(0.5)
-    await s.send([None, None, None])               # "tracking invalid" -> stop
+    await s.send([None] * n)               # "tracking invalid" -> stop
 
     print("watchdog: one forward command, then silence - every car should stop by itself "
           f"within {protocol.CMD_TIMEOUT_MS} ms")
-    await s.send([1, 1, 1])
+    await s.send([1] * n)
     await asyncio.sleep(1.0)
 
     if isinstance(link, links.SimLink):
@@ -116,7 +116,7 @@ async def drive_demo(link: links.Link) -> None:
 
 async def calibrate(link: links.Link, robot: int) -> None:
     s = Sender(link)
-    acts = [0, 0, 0]
+    acts = [0] * link.n_bots
     ask = lambda msg: asyncio.to_thread(input, msg)
 
     await ask(f"\ncalibrate robot {robot}: put it ON THE FLOOR with ~1 m clear ahead, press Enter ")
@@ -155,19 +155,20 @@ async def wait_for_phone(counter: list, timeout_s: float = 180.0) -> bool:
 async def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--link", choices=["sim", "ble"], default="sim")
-    ap.add_argument("--names", nargs=3, metavar="NAME",
-                    help="the 3 micro:bit names (button B on each car), robot 0 first")
+    ap.add_argument("--names", nargs="+", metavar="NAME",
+                    help="1-4 micro:bit names (button B on each car), robot 0 first")
+    ap.add_argument("--sim-bots", type=int, default=3, help="number of simulated cars")
     ap.add_argument("--scan", type=float, default=8.0, help="BLE scan seconds")
     ap.add_argument("--count", type=int, default=30, help="pings per car")
     ap.add_argument("--drive", action="store_true", help="motion + watchdog test")
-    ap.add_argument("--calibrate", type=int, choices=[0, 1, 2], metavar="ROBOT",
+    ap.add_argument("--calibrate", type=int, metavar="ROBOT",
                     help="speed calibration run for one car")
     ap.add_argument("--phone", action="store_true", help="ping with the phone streaming")
     ap.add_argument("--sim-latency", type=float, default=8.0, help="sim one-way latency, ms")
     ap.add_argument("--sim-loss", type=float, default=0.0, help="sim packet loss 0..1")
     args = ap.parse_args()
     if args.link == "ble" and not args.names:
-        ap.error("--link ble needs --names NAME0 NAME1 NAME2")
+        ap.error("--link ble needs --names NAME0 [NAME1 ...]")
     if args.phone and args.link != "ble":
         ap.error("--phone needs --link ble")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s",

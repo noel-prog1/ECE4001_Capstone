@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera hub</title>
+<style>
+  :root { --bg:#15181c; --panel:#20252b; --text:#e8ecef; --dim:#8d98a3; --accent:#ffb020; --ok:#4cc38a; --bad:#ff6b5e; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:12px; background:var(--bg); color:var(--text); font:16px/1.4 system-ui, sans-serif; max-width:640px; margin-inline:auto; }
+  header { display:flex; justify-content:space-between; align-items:baseline; gap:12px; }
+  h1 { font-size:1.2rem; margin:0; }
+  #status { font-size:.9rem; color:var(--dim); text-align:right; }
+  #status.ok { color:var(--ok); } #status.bad { color:var(--bad); }
+  canvas { width:100%; aspect-ratio:4/3; display:block; background:#000; border-radius:8px; margin:10px 0; touch-action:manipulation; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0; }
+  label { color:var(--dim); font-size:.9rem; }
+  select, button { font:inherit; color:var(--text); background:var(--panel); border:2px solid transparent; border-radius:8px; padding:8px 12px; }
+  button.sw { border-color:#333a42; min-height:44px; }
+  button.sw.sel { border-color:var(--accent); }
+  button.sw .dot { display:inline-block; width:.9em; height:.9em; border-radius:50%; margin-right:6px; vertical-align:-1px; background:#555; }
+  #conn { width:100%; background:var(--accent); color:#1a1200; font-weight:600; padding:12px; }
+  #conn.on { background:var(--panel); color:var(--text); }
+  #hint { color:var(--dim); font-size:.9rem; margin:6px 0; }
+  input[type=range] { flex:1; min-width:120px; }
+</style>
+</head>
+<body>
+<header><h1>Camera hub</h1><div id="status">starting…</div></header>
+<canvas id="view" width="320" height="240"></canvas>
+<p id="hint">Use a solid, long triangle per bot. Choose its label, then tap inside the marker to teach its colour. The dot marks the pointed end.</p>
+<div class="row" id="swatches"></div>
+<div class="row">
+  <label for="n">Bots</label>
+  <select id="n"><option>1</option><option>2</option><option>3</option><option>4</option></select>
+  <label for="tol">Colour tolerance</label>
+  <input type="range" id="tol" min="5" max="40" value="15">
+</div>
+<button id="conn">Connect to laptop</button>
+
+<script>
+const SERVICE = "12345678-1234-5678-1234-56789abcdef0";   // must match laptop_hub.py
+const CHAR    = "12345678-1234-5678-1234-56789abcdef1";
+const W = 320, H = 240;          // analysis resolution (4:3)
+const SEND_MS = 80;              // ~12 packets per second
+const MIN_BLOB = 4;              // ignore blobs smaller than this many pixels
+const NO_VALUE = 255;
+
+/*PURE*/
+function rgb2hsv(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+  let h = 0;
+  if (d) {
+    if (mx === r) h = ((g - b) / d) % 6; else if (mx === g) h = (b - r) / d + 2; else h = (r - g) / d + 4;
+    h *= 60; if (h < 0) h += 360;
+  }
+  return [h, mx ? d / mx : 0, mx];
+}
+
+// Finds colour blobs. refs[k] = {h,s,v} or null. Returns blobs[k] = [{x,y,n}...] largest first.
+function analyze(px, w, h, refs, tol) {
+  const cls = new Int8Array(w * h).fill(-1);
+  for (let i = 0; i < w * h; i++) {
+    const [ph, s, v] = rgb2hsv(px[i * 4], px[i * 4 + 1], px[i * 4 + 2]);
+    if (s < 0.25 || v < 0.2) continue;
+    let best = -1, bd = tol;
+    for (let k = 0; k < refs.length; k++) {
+      const r = refs[k];
+      if (!r || s < r.s * 0.5 || v < r.v * 0.5) continue;
+      let dh = Math.abs(ph - r.h); dh = Math.min(dh, 360 - dh);
+      if (dh < bd) { bd = dh; best = k; }
+    }
+    cls[i] = best;
+  }
+  const seen = new Uint8Array(w * h), stack = new Int32Array(w * h);
+  const blobs = refs.map(() => []);
+  for (let i = 0; i < w * h; i++) {
+    const c = cls[i];
+    if (c < 0 || seen[i]) continue;
+    let sp = 0, n = 0, sx = 0, sy = 0;
+    const pixels = [];
+    stack[sp++] = i; seen[i] = 1;
+    while (sp) {
+      const p = stack[--sp], x = p % w, y = (p / w) | 0;
+      n++; sx += x; sy += y;
+      if (c > 0) pixels.push(p);
+      if (x > 0 && !seen[p - 1] && cls[p - 1] === c) { seen[p - 1] = 1; stack[sp++] = p - 1; }
+      if (x < w - 1 && !seen[p + 1] && cls[p + 1] === c) { seen[p + 1] = 1; stack[sp++] = p + 1; }
+      if (y > 0 && !seen[p - w] && cls[p - w] === c) { seen[p - w] = 1; stack[sp++] = p - w; }
+      if (y < h - 1 && !seen[p + w] && cls[p + w] === c) { seen[p + w] = 1; stack[sp++] = p + w; }
+    }
+    if (n >= MIN_BLOB) blobs[c].push({ x: sx / n + 0.5, y: sy / n + 0.5, n, pixels });
+  }
+  blobs.forEach(b => b.sort((a, c) => c.n - a.n));
+  return blobs;
+}
+
+// A long triangular marker has a wide base and a tapered tip.
+function arrowPose(blob, width) {
+  if (blob.n < 24) return null;
+  let xx = 0, yy = 0, xy = 0;
+  const points = blob.pixels.map(p => [p % width + 0.5 - blob.x,
+                                        Math.floor(p / width) + 0.5 - blob.y]);
+  for (const [x, y] of points) { xx += x*x; yy += y*y; xy += x*y; }
+  const spread = Math.hypot(xx - yy, 2*xy);
+  if (spread < 0.30 * (xx + yy)) return null;
+  const angle = 0.5 * Math.atan2(2*xy, xx - yy);
+  let ux = Math.cos(angle), uy = Math.sin(angle);
+  let lo = Infinity, hi = -Infinity;
+  const along = points.map(([x, y]) => {
+    const t = x*ux + y*uy;
+    lo = Math.min(lo, t); hi = Math.max(hi, t);
+    return t;
+  });
+  const length = hi - lo;
+  if (length < 12) return null;
+  // Compare the number of pixels in the outer quarter at each end.
+  let low = 0, high = 0;
+  for (const t of along) {
+    if (t <= lo + length/4) low++;
+    if (t >= hi - length/4) high++;
+  }
+  if (Math.max(low, high) < 2 * Math.min(low, high)) return null;
+  const center = (lo + hi) / 2;
+  const x = blob.x + ux*center, y = blob.y + uy*center;
+  if (low < high) { ux = -ux; uy = -uy; }
+  const offset = length / 2;
+  return {x, y, rear: {x:x-ux*offset, y:y-uy*offset},
+                front: {x:x+ux*offset, y:y+uy*offset}};
+}
+
+// Keep the existing hub format. Both virtual points come from one marker.
+function buildPacket(target, poses, w, h) {
+  const encode = (value, size) => Math.max(0, Math.min(254, Math.round(value / size * 254)));
+  const q = b => b ? [encode(b.x, w), encode(b.y, h)] : [NO_VALUE, NO_VALUE];
+  return Uint8Array.from([poses.length, ...q(target),
+    ...poses.flatMap(p => q(p?.rear)), ...poses.flatMap(p => q(p?.front))]);
+}
+/*END_PURE*/
+
+// ---- UI state ---------------------------------------------------------
+const $ = id => document.getElementById(id);
+const view = $("view"), vctx = view.getContext("2d");
+const small = document.createElement("canvas"); small.width = W; small.height = H;
+const sctx = small.getContext("2d", { willReadFrequently: true });
+const video = document.createElement("video"); video.playsInline = true; video.muted = true;
+let n = 3, tol = 15, sel = 0, cal = {}, lastPx = null;
+try { Object.assign(cal, JSON.parse(localStorage.getItem("arrowCal") || "{}")); n = +localStorage.getItem("n") || n; tol = +localStorage.getItem("tol") || tol; } catch (e) {}
+const roles = () => ["Target", ...Array.from({ length: n }, (_, i) => "Bot " + (i + 1) + " arrow")];
+const keys  = () => ["target", ...Array.from({ length: n }, (_, i) => "arrow" + (i + 1))];
+const save = () => { try { localStorage.setItem("arrowCal", JSON.stringify(cal)); localStorage.setItem("n", n); localStorage.setItem("tol", tol); } catch (e) {} };
+const hsl = c => c ? `hsl(${c.h},${Math.round(c.s * 100)}%,${Math.round(35 + c.v * 20)}%)` : "#555";
+function setStatus(t, cls) { $("status").textContent = t; $("status").className = cls || ""; }
+
+function drawSwatches() {
+  const box = $("swatches"); box.innerHTML = "";
+  roles().forEach((label, i) => {
+    const b = document.createElement("button");
+    b.className = "sw" + (i === sel ? " sel" : "");
+    b.innerHTML = `<span class="dot" style="background:${hsl(cal[keys()[i]])}"></span>`;
+    b.append(label);
+    b.onclick = () => { sel = i; drawSwatches(); };
+    box.append(b);
+  });
+}
+$("n").value = n; $("tol").value = tol;
+$("n").onchange = e => { n = +e.target.value; sel = 0; save(); drawSwatches(); };
+$("tol").oninput = e => { tol = +e.target.value; save(); };
+
+// Tap the picture to learn the colour of the selected marker (average of a 5x5 patch).
+view.addEventListener("click", e => {
+  if (!lastPx) return;
+  const r = view.getBoundingClientRect();
+  const cx = Math.floor((e.clientX - r.left) / r.width * W), cy = Math.floor((e.clientY - r.top) / r.height * H);
+  let R = 0, G = 0, B = 0, c = 0;
+  for (let y = cy - 2; y <= cy + 2; y++) for (let x = cx - 2; x <= cx + 2; x++) {
+    if (x < 0 || y < 0 || x >= W || y >= H) continue;
+    const i = (y * W + x) * 4; R += lastPx[i]; G += lastPx[i + 1]; B += lastPx[i + 2]; c++;
+  }
+  const [h, s, v] = rgb2hsv(R / c, G / c, B / c);
+  if (s < 0.25 || v < 0.2) { setStatus("That spot is too grey or dark — tap a brightly coloured marker", "bad"); return; }
+  cal[keys()[sel]] = { h, s, v }; save();
+  if (sel < roles().length - 1) sel++;
+  drawSwatches();
+});
+
+// ---- Camera -------------------------------------------------------------
+async function startCamera() {
+  if (!isSecureContext) { setStatus("Camera needs HTTPS (or localhost)", "bad"); return; }
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: 640, height: 480 }, audio: false });
+    video.srcObject = s; await video.play();
+    if (navigator.bluetooth) setStatus("camera ready");
+  } catch (e) { setStatus("Camera blocked: " + e.message, "bad"); }
+}
+
+// ---- Bluetooth ------------------------------------------------------------
+let dev = null, chr = null, writing = false, want = false, wake = null;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function openGatt() {
+  const server = await dev.gatt.connect();
+  chr = await (await server.getPrimaryService(SERVICE)).getCharacteristic(CHAR);
+  setStatus("connected to laptop", "ok");
+}
+async function onDrop() {
+  chr = null;
+  while (want) {                                   // keep retrying until the user disconnects
+    setStatus("laptop link lost — reconnecting…", "bad");
+    try { await openGatt(); return; } catch (e) { await sleep(1500); }
+  }
+}
+$("conn").onclick = async () => {
+  if (want) {                                      // acts as a Disconnect button
+    want = false; if (dev && dev.gatt.connected) dev.gatt.disconnect();
+    if (wake) { wake.release().catch(() => {}); wake = null; }
+    $("conn").textContent = "Connect to laptop"; $("conn").className = ""; setStatus("disconnected"); return;
+  }
+  if (!navigator.bluetooth) { setStatus("No Web Bluetooth: use Chrome on Android (or Bluefy on iPhone)", "bad"); return; }
+  try {
+    if (!dev) {
+      dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+      dev.addEventListener("gattserverdisconnected", onDrop);
+    }
+    want = true; setStatus("connecting…");
+    await openGatt();
+    $("conn").textContent = "Disconnect"; $("conn").className = "on";
+    try { wake = await navigator.wakeLock.request("screen"); } catch (e) {}
+  } catch (e) { want = false; setStatus("Connect failed: " + e.message, "bad"); }
+};
+
+// ---- Main loop: grab frame, find markers, draw, send -------------------------
+function tick() {
+  if (video.readyState < 2) return;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  let sw = vw, sh = vh;                            // centre-crop the video to 4:3
+  if (vw / vh > 4 / 3) sw = vh * 4 / 3; else sh = vw * 3 / 4;
+  const sx = (vw - sw) / 2, sy = (vh - sh) / 2;
+  sctx.drawImage(video, sx, sy, sw, sh, 0, 0, W, H);
+  vctx.drawImage(video, sx, sy, sw, sh, 0, 0, view.width, view.height);
+  lastPx = sctx.getImageData(0, 0, W, H).data;
+
+  const k = keys(), refs = k.map(key => cal[key] || null);
+  const blobs = analyze(lastPx, W, H, refs, tol);
+  const target = blobs[0][0];
+  const poses = blobs.slice(1).map(list => list.length ? arrowPose(list[0], W) : null);
+  const sx2 = view.width / W, sy2 = view.height / H;
+  vctx.lineWidth = 2;
+  vctx.font = "bold 14px system-ui";
+  vctx.fillStyle = vctx.strokeStyle = "#fff";
+  if (target) vctx.fillText("T", target.x*sx2, target.y*sy2);
+  poses.forEach((pose, i) => {
+    if (!pose) return;
+    const x = pose.front.x*sx2, y = pose.front.y*sy2;
+    vctx.beginPath();
+    vctx.moveTo(pose.rear.x*sx2, pose.rear.y*sy2);
+    vctx.lineTo(x, y);
+    vctx.stroke();
+    vctx.beginPath();
+    vctx.arc(x, y, 4, 0, 2*Math.PI);
+    vctx.fill();
+    vctx.fillText("Bot " + (i+1), pose.x*sx2 + 6, pose.y*sy2 - 6);
+  });
+
+  if (chr && !writing) {
+    writing = true;
+    const pkt = buildPacket(target, poses, W, H);
+    const w = chr.writeValueWithoutResponse ? chr.writeValueWithoutResponse(pkt) : chr.writeValue(pkt);
+    w.catch(() => {}).finally(() => { writing = false; });
+  }
+}
+
+drawSwatches();
+if (!navigator.bluetooth) setStatus("No Web Bluetooth: use Chrome on Android", "bad");
+startCamera();
+setInterval(tick, SEND_MS);
+</script>
+</body>
+</html>
