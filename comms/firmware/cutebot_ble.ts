@@ -19,6 +19,12 @@
  * Works with any number of cars: a command line carries one slot per car
  * ("C12:1" for one car, "C12:150" for three); a car with no slot stops.
  *
+ * Sensor telemetry (for the laptop's sensor test and heading fusion): after
+ * "T<id>:<ms>" the car sends "Y<id>:<mx>,<my>,<mz>,<cm>" every <ms> - the raw
+ * magnetic field in microtesla on the board's three axes and the ultrasonic
+ * distance ahead in cm (0 = no echo). Buttons A+B run the micro:bit's own
+ * compass calibration (the first field reading may also start it).
+ *
  * LEDs: "?" = connected, waiting for ID; digit = assigned ID;
  *       X = disconnected; top-right pixel blinks on every accepted command.
  */
@@ -32,11 +38,12 @@ const SESSION_RESET_MS = 1000  // after this much silence any seq starts a new s
 //   SPIN -> ~3 rad/s   (one full turn in ~2.1 s)
 // The simulator the policy was trained in uses exactly those speeds.
 const FWD = 40
-const SPIN = 30
+const SPIN = 22                // measured: 12 -> no turn, 20 -> 1.65 rad/s, 30 -> 7.7 rad/s
 const REV = -26                // simulator reverses at 0.65 x forward speed
 
 // ---------------- state ----------------
 let BOT_ID = -1                // -1 = not assigned yet
+let telemetryMs = 0            // sensor telemetry period, 0 = off
 let action = 0
 let lastSeq = -1
 let lastCmdMs = -100000
@@ -89,6 +96,13 @@ function handleLine(line: string): string {
         if (num == BOT_ID && isDigits(tail)) return "R" + BOT_ID + ":" + tail
         return ""
     }
+    if (kind == "T") {                                          // telemetry period
+        if (num == BOT_ID && isDigits(tail)) {
+            const ms = parseInt(tail)
+            telemetryMs = ms == 0 ? 0 : Math.max(50, Math.min(2000, ms))
+        }
+        return ""
+    }
     if (kind != "C" || tail.length < 1 || tail.length > 10 || num > 65535) return ""
     for (let i = 0; i < tail.length; i++) {                     // validate all slots
         const c = tail.charCodeAt(i)
@@ -126,6 +140,7 @@ bluetooth.onBluetoothConnected(function () {
 bluetooth.onBluetoothDisconnected(function () {
     drive(0)                                   // link lost -> stop immediately
     BOT_ID = -1                                // must be re-assigned on reconnect
+    telemetryMs = 0
     basic.showIcon(IconNames.No)
 })
 
@@ -138,6 +153,29 @@ bluetooth.onUartDataReceived(serial.delimiters(Delimiters.NewLine), function () 
 basic.forever(function () {
     if (action != 0 && control.millis() - lastCmdMs > CMD_TIMEOUT_MS) drive(0)
     basic.pause(20)
+})
+
+// ---------------- sensor telemetry ----------------
+basic.forever(function () {
+    if (telemetryMs > 0 && BOT_ID >= 0) {
+        const start = control.millis()
+        const mx = Math.round(input.magneticForce(Dimension.X))
+        const my = Math.round(input.magneticForce(Dimension.Y))
+        const mz = Math.round(input.magneticForce(Dimension.Z))
+        const cm = cuteBot.ultrasonic(cuteBot.SonarUnit.Centimeters)
+        bluetooth.uartWriteString("Y" + BOT_ID + ":" + mx + "," + my + "," + mz + "," + cm + "\n")
+        // reading + sending takes ~50 ms; pause only for the rest of the period
+        basic.pause(Math.max(5, telemetryMs - (control.millis() - start)))
+    } else {
+        basic.pause(100)
+    }
+})
+
+// Buttons A+B: the micro:bit's compass calibration (tilt the car until the screen fills).
+input.onButtonPressed(Button.AB, function () {
+    drive(0)
+    input.calibrateCompass()
+    if (BOT_ID >= 0) basic.showNumber(BOT_ID)
 })
 
 // Button B: scroll this micro:bit's name (what to pass to --names on the laptop).

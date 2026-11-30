@@ -10,25 +10,39 @@ phone arrow page ─BLE─▶ scene.Tracker ─────────▶ contr
 
 | File | What it does |
 |---|---|
-| `swarm_demo.ipynb` | The demo: connect → camera → car check → **camera calibration** → goal → run → results |
+| `swarm_demo.ipynb` | The demo: connect → camera → car check → goal → run → results |
 | `scene.py` | Decodes arrow-page packets (front *i* belongs to car *i*). `Rectifier` learns the camera's tilt; `ViewBounds` is the usable part of the picture. |
 | `controller.py` | Cooperative push for any number of cars, in floor coordinates. Predicts each car's pose from the commands sent since the frame, keeps lost cars and the object on their last-seen positions, makes lost cars retrace their path, and learns where cars leave the picture. |
 | `runner.py` | Live loop (one command every 140 ms; stops on stale camera data), car check, calibration drive, goal teaching. |
 | `sim.py` | Simulated cars, object and camera: same packets, same firmware rules, policy-simulator speeds. The camera can be tilted, with far markers too small to detect, darker patches and the object hiding cars. |
 | `plot.py` | Top-down pictures, in floor coordinates |
 | `jitter_test.py` | Measures tracking jitter and recommends `SMOOTH` |
+| `sensor_test.ipynb` | Tests the car's own compass and ultrasonic sensor; saves every reading to `runs/sensor_test_*.json` |
+| `sensors.py` | Compass heading from the raw magnetometer (works with the board upright), ultrasonic filtering |
 | `test_demo.py` | `python -m unittest -v test_demo` |
 
 **Markers.** Each car carries one long solid triangle (about 2:1), tip forward, centred, with a different colour per car. The object carries the page's **Target** colour. The goal is taught by placing the object at the destination and running the goal cell.
 
-**Car check.** Each car rotates and then drives briefly. This verifies that `NAMES` order matches the colours, that rotate-left turns anticlockwise, and that the triangle points forward. It also measures turn rate and speed. Reversed motors and backwards triangles are corrected in software.
+**Physical setup that matters** (from the first real test): the marker must lie **flat and level**, mounted on a card across the top of the car rather than bent over the upright micro:bit. The object should be **low**: a tall cup hides cars behind it and appears shifted when viewed at an angle. The camera should be **high and pointing as straight down as possible**, covering about 1.2 m of floor.
 
-**Camera calibration.** With the object out of view, each car drives to five points and turns a full circle at each. Every triangle has the same real length, so how its apparent length changes across the picture and with direction gives the camera's tilt. A fit is used only if it makes the lengths clearly more uniform; a camera looking straight down is left uncorrected. Picture edges and margins stay in picture units, since what limits tracking (the frame edge, markers too small to see) is a property of the picture.
+**Car check.** Each car turns left then right, then drives forward and back. Turns are summed frame by frame, so readings can't wrap around, and every direction is cross-checked by its opposite. Consistent results correct reversed motors or a backwards triangle in software; inconsistent readings are reported instead of changing a setting. The check measures turn rate and speed, suggests firmware `FWD`/`SPIN` changes for cars much faster than the 20 cm/s / 3 rad/s design speed, and reports how often the marker is read back to front.
+
+**Front/back flips.** The page judges a triangle's front from its shape and sometimes gets it wrong. A car can't turn 180° between two frames, so the tracker turns such readings back round, and re-locks if its own reference was the wrong way round.
+
+**Camera calibration** (`runner.calibrate_camera`; removed from the notebook because it was unreliable on real hardware, so a straight-down camera is the recommended setup). With the object out of view, each car drives to five points and turns a full circle at each. Every triangle has the same real length, so how its apparent length changes across the picture and with direction gives the camera's tilt. A fit is used only if it makes the lengths clearly more uniform; a camera looking straight down is left uncorrected. Picture edges and margins stay in picture units, since what limits tracking (the frame edge, markers too small to see) is a property of the picture.
 
 **When tracking drops out.**
 - **Brief loss** (glare, shadow, behind the object): the car keeps going on its last-seen position, predicted forward from its commands, for up to 0.8 s. The object's last position is held for up to 3 s.
 - **Longer loss:** the car retraces its path back to where it was last seen, then turns on the spot in steps until the camera finds it.
 - **Leaving the picture:** a car lost while driving toward an edge marks that edge, and later targets keep further from it for the rest of the session.
+
+**Car sensors (being evaluated).** The firmware can stream the raw magnetic field and the ultrasonic distance (`T<id>:<ms>` → `Y<id>:…`). Results from two real runs (one car, `runs/sensor_test_*_ble.json`):
+- **Compass:** steady to 1.3–2.5° while still. Calibrated with the motors off, it agrees with the camera to 9° rms (near 12°, middle 7.5°, far 8.4°). The worst single reading was 25° off.
+  - At the far spot, the camera's own heading was the jumpier of the two.
+  - The car's own magnetic offset sometimes jumps by 3–4 µT (8–16°) after the motors run, so the compass needs to be re-aligned to the camera regularly.
+  - Calibrating during a continuous spin gives 16° rms instead, because running motors move the field.
+- **Ultrasonic:** within 3 cm from 10 to 50 cm when facing the object, and within 1 cm after a straight-line correction. In one approach it lost the object between about 30 and 18 cm and read something behind it (61–69 cm), so it should only be trusted when it roughly agrees with the camera.
+- **Turn rate:** `SPIN` 12 gives no turn, 20 gives 1.65 rad/s and 30 gives 7.7 rad/s. 22 should give about 3 rad/s.
 
 **Why not the trained RL policy?** `CameraHost` needs exactly 3 cars and 3 objects. The arrow page reports 1–4 cars and one Target. Once the phone packet carries three objects, `DemoBrain.decide()` is the place to switch to it for 3-car runs.
 

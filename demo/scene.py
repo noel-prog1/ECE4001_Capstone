@@ -184,8 +184,14 @@ class Rectifier:
         axial = abs(np.mean(np.exp(2j * ang)))           # 1 = all one direction
         rep["position_spread"] = round(float(max(np.std(mx), np.std(my))), 3)
         rep["direction_variety"] = round(float(1 - axial), 2)
-        if rep["position_spread"] < 0.08:
-            rep["reason"] = "cars were seen in too small an area"
+        cells = {}
+        for x, y in zip(mx, my):                         # 3 x 3 grid over the picture
+            key = (min(2, max(0, int(x / ASPECT * 3))), min(2, max(0, int(y * 3))))
+            cells[key] = cells.get(key, 0) + 1
+        rep["picture_cells_covered"] = sum(1 for v in cells.values() if v >= 10)
+        if rep["position_spread"] < 0.08 or rep["picture_cells_covered"] < 4:
+            rep["reason"] = (f"cars were seen in too small a part of the picture "
+                             f"({rep['picture_cells_covered']} of 9 areas)")
             return rep
         free = [0, 1] + ([2, 3] if axial < 0.85 else [])  # stretch needs several directions
         base = np.array(self.IDENTITY)
@@ -268,12 +274,24 @@ class Tracker:
     of its last k sightings, which removes most frame-to-frame jitter from the
     colour tracking at the cost of ~(k-1)/2 frames of extra delay. A car that
     is not seen in the current frame stays None here; DemoBrain decides how
-    long to keep using its last known position."""
+    long to keep using its last known position.
+
+    Front/back flips: the page decides which end of a triangle is the front
+    from its shape, and gets it wrong now and then (bent or untapered markers,
+    oblique views). A car cannot turn 180 degrees between two frames, so a
+    heading that jumps by more than FLIP_DEG between close sightings is turned
+    back round. If most recent sightings needed that, the reference itself was
+    the wrong way round and is reset. flip_rate(i) reports how often it happens."""
+
+    FLIP_GAP = 0.25             # s: only compare sightings this close together
+    FLIP_DEG = 120.0
 
     def __init__(self, smooth: int = 1, rectifier: Optional[Rectifier] = None) -> None:
         self.smooth = max(1, smooth)
         self.rect = rectifier or Rectifier()
         self._hist: dict = {}
+        self._last_h: dict = {}                     # car -> (image heading, t)
+        self._flips: dict = {}                      # car -> recent "was flipped" flags
         self.latest: Optional[Frame] = None
         self.count = 0
         self._lengths: deque[float] = deque(maxlen=60)
@@ -308,10 +326,11 @@ class Tracker:
         if img is None:
             return
         robots = []
-        for r in img.robots:
+        for i, r in enumerate(img.robots):
             if r is None:
                 robots.append(None)
                 continue
+            r = self._unflip(i, r, img.t)
             rear, front = endpoints(r)
             self.rect.add(rear, front)
             self._img_lengths.append(r.length)
@@ -324,6 +343,30 @@ class Tracker:
         self._lengths.extend(r.length for r in frame.robots if r is not None)
         for fn in self._listeners:
             fn(frame)
+
+    def _unflip(self, i: int, r: Pose, t: float) -> Pose:
+        last = self._last_h.get(i)
+        flipped = False
+        out = r
+        if last is not None and t - last[1] <= self.FLIP_GAP:
+            d = (r.heading - last[0] + math.pi) % (2 * math.pi) - math.pi
+            if abs(d) > math.radians(self.FLIP_DEG):
+                h = (r.heading + 2 * math.pi) % (2 * math.pi) - math.pi
+                out = Pose(r.x, r.y, h, r.length)
+                flipped = True
+        flags = self._flips.setdefault(i, deque(maxlen=80))
+        flags.append(flipped)
+        recent = list(flags)[-12:]
+        if len(recent) == 12 and sum(recent) >= 9:      # the reference was the wrong way round
+            out = r
+            flags.clear()
+        self._last_h[i] = (out.heading, t)
+        return out
+
+    def flip_rate(self, i: int) -> float:
+        """Fraction of recent sightings of car i whose front/back had to be corrected."""
+        f = self._flips.get(i)
+        return sum(f) / len(f) if f else 0.0
 
     def _smoothed(self, frame: Frame) -> Frame:
         k = self.smooth

@@ -10,7 +10,10 @@ SimCore      kinematic world in metres. Cars move like the trained policy's
              The camera can look straight down (default) or be TILTED, with the
              practical problems that brings: far arrows too small to detect,
              noisy apparent lengths, darker patches where tracking fails, and
-             the object hiding cars behind it.
+             the object hiding cars behind it. Each car also has a simulated
+             micro:bit magnetometer (upright board, hard/soft iron, noise,
+             interference while the motors run) and ultrasonic sensor, sent as
+             telemetry when requested ("T<id>:<ms>").
 SimWorld     real-time wrapper: behaves like a links.Link for commands and
              calls on_camera(raw, t) with arrow-page packets, with latency.
 simulate()   fast, deterministic run of the whole loop (no real time) for tests.
@@ -48,7 +51,12 @@ class SimCore:
                  motor_flip: bool = False, arrow_backwards: tuple = (),
                  camera: Optional[dict] = None, min_arrow_px: float = 0.0, len_noise: float = 0.0,
                  dark_zones: tuple = (), occlusion: bool = False,
-                 cam_height: float = 1.0, obj_height: float = 0.10) -> None:
+                 cam_height: float = 1.0, obj_height: float = 0.10, flip_prob: float = 0.0,
+                 mag_north: float = 1.2, mag_h: float = 22.0, mag_v: float = -40.0,
+                 mag_offset: tuple = (12.0, -20.0, 7.0), mag_scale: tuple = (1.0, 1.0, 1.15),
+                 mag_noise: float = 0.8, mag_motor: tuple = (3.0, 1.5, -2.0),
+                 sonar_noise: float = 0.5, sonar_cone_deg: float = 15.0,
+                 sonar_wild: float = 0.0) -> None:
         self.n = n_cars
         self.rng = random.Random(seed)
         self.arrow_len, self.car_r, self.obj_r = arrow_len, car_radius, obj_radius
@@ -57,6 +65,13 @@ class SimCore:
         self.dropout, self.len_noise, self.min_arrow_px = dropout, len_noise, min_arrow_px
         self.dark_zones, self.occlusion = list(dark_zones), occlusion
         self.cam_height, self.obj_height = cam_height, obj_height
+        self.flip_prob = flip_prob                   # page reports the marker back to front
+        self.mag_north, self.mag_h, self.mag_v = mag_north, mag_h, mag_v
+        self.mag_offset, self.mag_scale, self.mag_noise = mag_offset, mag_scale, mag_noise
+        self.mag_motor = mag_motor                   # field change while the motors run
+        self.sonar_noise, self.sonar_cone = sonar_noise, math.radians(sonar_cone_deg)
+        self.sonar_wild = sonar_wild                 # chance of a wild reading (real car: ~5-10%)
+        self.lifted = False                          # wheels off the floor: motors run, car stays put
         self.motor_flip = motor_flip                 # simulate rotate-left turning clockwise
         self.arrow_backwards = set(arrow_backwards)  # simulate a triangle stuck on backwards
         self.receivers = [protocol.BotReceiver() for _ in range(n_cars)]
@@ -118,6 +133,8 @@ class SimCore:
 
     # -- physics -------------------------------------------------------------
     def step(self, dt: float) -> None:
+        if self.lifted:
+            return
         for c, r in zip(self.cars, self.receivers):
             a = r.action
             if self.motor_flip:
@@ -191,6 +208,8 @@ class SimCore:
             x, y, h = self.cars[k]
             x, y = x + g(0, self.pos_noise), y + g(0, self.pos_noise)
             h += g(0, self.heading_noise) + (math.pi if k in self.arrow_backwards else 0.0)
+            if self.rng.random() < self.flip_prob:
+                h += math.pi
             hx, hy = math.cos(h) * self.arrow_len / 2, math.sin(h) * self.arrow_len / 2
             r_img, f_img = self.to_view(x - hx, y - hy), self.to_view(x + hx, y + hy)
             if self.len_noise:                       # the page measures length from edge pixels
@@ -207,6 +226,36 @@ class SimCore:
             rears += view_to_byte(*r_img)
             fronts += view_to_byte(*f_img)
         return bytes([n_page, *out_t, *rears, *fronts])
+
+    # -- the cars' own sensors ------------------------------------------------
+    def magnetometer(self, i: int) -> tuple[int, int, int]:
+        """Raw field (microtesla) on the board axes of car i's upright micro:bit."""
+        h = self.cars[i][2]
+        rel = self.mag_north - h
+        fwd, left, up = self.mag_h * math.cos(rel), self.mag_h * math.sin(rel), self.mag_v
+        board = [-left, up, -fwd]                    # board standing upright, facing backwards
+        moving = self.receivers[i].action != STOP
+        out = []
+        for k in range(3):
+            v = board[k] * self.mag_scale[k] + self.mag_offset[k] + self.rng.gauss(0, self.mag_noise)
+            out.append(round(v + (self.mag_motor[k] if moving else 0.0)))
+        return out[0], out[1], out[2]
+
+    def sonar_cm(self, i: int) -> int:
+        """Ultrasonic distance ahead of car i to the object, 0 = no echo."""
+        x, y, h = self.cars[i]
+        fx, fy = x + self.car_r * math.cos(h), y + self.car_r * math.sin(h)
+        vx, vy = self.obj[0] - fx, self.obj[1] - fy
+        d = math.hypot(vx, vy) - self.obj_r
+        if abs(math.remainder(math.atan2(vy, vx) - h, 2 * math.pi)) > self.sonar_cone or not 0.02 <= d <= 3.0:
+            return 0
+        if self.sonar_wild and self.rng.random() < self.sonar_wild:
+            return self.rng.randint(5, 200)
+        return max(1, int(d * 100 + self.rng.gauss(0, self.sonar_noise)))
+
+    def telemetry_line(self, i: int) -> str:
+        mx, my, mz = self.magnetometer(i)
+        return f"Y{i}:{mx},{my},{mz},{self.sonar_cm(i)}"
 
     def object_view(self) -> tuple[float, float]:
         return self.to_view(*self.obj)
@@ -232,7 +281,8 @@ class SimWorld(links.Link):
         now = time.monotonic() * 1000
         for i, r in enumerate(self.core.receivers):
             r.handle(protocol.encode_assign(i), now)
-        self._tasks = [asyncio.create_task(self._physics()), asyncio.create_task(self._camera())]
+        self._tasks = [asyncio.create_task(self._physics()), asyncio.create_task(self._camera()),
+                       asyncio.create_task(self._telemetry())]
 
     async def stop(self) -> None:
         for r in self.core.receivers:
@@ -255,6 +305,17 @@ class SimWorld(links.Link):
             await asyncio.sleep(self.cam_period)
             pkt = self.core.packet()
             loop.call_later(self.cam_latency, lambda p=pkt: self.on_camera(p, time.monotonic()))
+
+    async def _telemetry(self) -> None:
+        loop = asyncio.get_running_loop()
+        due = [0.0] * self.core.n
+        while True:
+            await asyncio.sleep(0.02)
+            now = time.monotonic()
+            for i, r in enumerate(self.core.receivers):
+                if r.telemetry_ms > 0 and r.bot_id is not None and now >= due[i]:
+                    loop.call_later(self.cmd_latency, self._emit, self.core.telemetry_line(i))
+                    due[i] = now + r.telemetry_ms / 1000
 
     async def send_line(self, line: str) -> None:
         asyncio.get_running_loop().call_later(self.cmd_latency, self._deliver, line)

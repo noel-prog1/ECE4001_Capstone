@@ -23,10 +23,12 @@ from typing import Callable, Optional
 
 import _paths  # noqa: F401
 import protocol
-from controller import FLIP, FWD, ROT_L, DemoBrain, PushParams, drive_to, wrap
+from controller import FLIP, FWD, REV, ROT_L, ROT_R, DemoBrain, PushParams, drive_to, wrap
 from scene import Frame, Tracker
 
 PERIOD = 0.14          # command cadence, same as the trained policy's step
+DESIGN_SPEED_CM_S = 20.0   # the speeds the controller (and the trained policy's simulator) assume
+DESIGN_TURN_RATE = 3.0
 
 
 class DemoRunner:
@@ -142,6 +144,7 @@ class DemoRunner:
         perspective is fitted from all sightings. Needs the whole picture clear."""
         pts = points or self.CAL_POINTS
         spin = 2 * math.pi / max(self.params.turn_rate, 0.5)
+        reached_total = tried = 0
         for i in (range(self.n) if cars is None else cars):
             seen = await self.snapshot(0.6)
             if i not in seen["cars"]:
@@ -151,39 +154,84 @@ class DemoRunner:
             for k in range(len(pts)):
                 target = pts[(k + i) % len(pts)]              # cars start at different points
                 reached = await self._drive_to(i, target, timeout_per_point)
+                tried += 1
+                reached_total += reached
                 if on_progress:
                     on_progress(f"car {i}: point {k + 1}/{len(pts)} {'reached' if reached else 'skipped'}")
                 acts = [0] * self.n
                 acts[i] = FLIP.get(ROT_L, ROT_L) if self.params.turn_flip else ROT_L
                 await self.hold(acts, spin)
         await self.stop_cars()
+        if tried == 0 or reached_total < max(3, tried // 2):
+            return {"accepted": False, "reason": f"only {reached_total} of {tried} calibration points "
+                    "reached; resolve car verification problems (or make room) and re-run"}
         return self.tracker.recalibrate()
 
     # -- per-car check -------------------------------------------------------
+    async def _watch(self, i: int, action: int, seconds: float) -> list[Frame]:
+        """Hold the RAW action (no turn_flip) on car i, let it settle, return the frames."""
+        acts = [0] * self.n
+        acts[i] = action
+        frames: list[Frame] = []
+        self.tracker.add_listener(frames.append)
+        try:
+            await self.hold(acts, seconds)
+            await asyncio.sleep(0.5)
+        finally:
+            self.tracker._listeners.remove(frames.append)
+        return frames
+
+    @staticmethod
+    def _turned(frames: list[Frame], j: int) -> Optional[float]:
+        """Total rotation of car j over the frames, added up frame to frame (so
+        it cannot wrap around), ignoring front/back flips; None if rarely seen."""
+        hs = [f.robots[j].heading for f in frames if j < len(f.robots) and f.robots[j] is not None]
+        if len(hs) < 3:
+            return None
+        total = 0.0
+        for a, b in zip(hs, hs[1:]):
+            d = wrap(b - a)
+            if abs(d) > math.radians(100):                # a flip the tracker did not catch
+                d = wrap(d + math.pi)
+            total += d
+        return total
+
+    @staticmethod
+    def _moved(frames: list[Frame], j: int, start) -> Optional[tuple[float, float]]:
+        """(along, across) displacement of car j relative to its start pose."""
+        pts = [f.robots[j] for f in frames if j < len(f.robots) and f.robots[j] is not None]
+        if len(pts) < 3:
+            return None
+        x0, y0, h0 = start
+        end = pts[-3:]
+        x1 = sorted(p.x for p in end)[1]
+        y1 = sorted(p.y for p in end)[1]
+        dx, dy = x1 - x0, y1 - y0
+        return dx * math.cos(h0) + dy * math.sin(h0), -dx * math.sin(h0) + dy * math.cos(h0)
+
     async def check_car(self, i: int, arrow_cm: Optional[float] = None) -> dict:
-        """Rotate car i left briefly, then drive it forward briefly, and watch.
-        Checks: the right car moved (NAMES order vs. arrow colours), rotate-left
-        really turns counter-clockwise, the arrow points forward; measures
-        turn rate and speed. Needs ~20 cm clear around the car."""
-        rep = {"car": i, "ok": False, "problems": []}
+        """Turn car i left then right, drive it forward then back, and watch.
+        Checks: the right car moved (NAMES order vs. marker colours), rotate-left
+        turns anticlockwise, the marker points forward. Each direction is
+        cross-checked by its opposite, so one bad reading cannot flip a setting.
+        Measures turn rate and speed; reports how often the marker was read back
+        to front. Needs ~20 cm clear around the car."""
+        rep = {"car": i, "ok": False, "problems": [], "warnings": []}
         before = await self.snapshot()
         if i not in before["cars"]:
             rep["problems"].append(f"Marker not detected (page 'Bot {i + 1} arrow')")
             return rep
-        acts = [0] * self.n
-        acts[i] = ROT_L
         t_turn = 3 * self.period
-        await self.hold(acts, t_turn)
-        await asyncio.sleep(0.5)
-        mid = await self.snapshot()
-        turned = {j: wrap(mid["cars"][j][2] - before["cars"][j][2])
-                  for j in before["cars"] if j in mid["cars"]}
-        if i not in turned:
+        fl = await self._watch(i, ROT_L, t_turn)
+        fr = await self._watch(i, ROT_R, t_turn)
+        left, right = self._turned(fl, i), self._turned(fr, i)
+        if left is None or right is None:
             rep["problems"].append("Marker lost during rotation")
             return rep
-        rep["turned_deg"] = round(math.degrees(turned[i]), 1)
-        others = [j for j, a in turned.items() if j != i and abs(a) > math.radians(15)]
-        if abs(turned[i]) < math.radians(15):
+        rep["turned_deg"] = (round(math.degrees(left)), round(math.degrees(right)))
+        min_turn = math.radians(15)
+        others = [j for j in range(self.n) if j != i and abs(self._turned(fl, j) or 0.0) > min_turn]
+        if abs(left) < min_turn and abs(right) < min_turn:
             if others:
                 rep["problems"].append(f"Car {others[0]} responded instead: NAMES order does not match "
                                        "the marker colours")
@@ -192,27 +240,55 @@ class DemoRunner:
             return rep
         if others:
             rep["problems"].append(f"Car {others[0]} also rotated: duplicate robot ID")
-        rep["turn_left_ok"] = turned[i] > 0
-        rep["turn_rate"] = round(abs(turned[i]) / t_turn, 2)
+        if left * right < 0 and min(abs(left), abs(right)) >= min_turn:
+            rep["turn_left_ok"] = left > 0
+            rep["turn_rate"] = round((abs(left) + abs(right)) / 2 / t_turn, 2)
+        else:
+            rep["problems"].append(f"Turn readings disagree (left {math.degrees(left):.0f}°, right "
+                                   f"{math.degrees(right):.0f}°): the marker must be flat and clearly tapered")
+            return rep
 
-        acts[i] = FWD
         t_fwd = 4 * self.period
-        await self.hold(acts, t_fwd)
-        await asyncio.sleep(0.5)
-        after = await self.snapshot()
-        if i not in after["cars"]:
+        start = await self.snapshot(0.4)
+        if i not in start["cars"]:
+            rep["problems"].append("Marker lost after rotation")
+            return rep
+        ff = await self._watch(i, FWD, t_fwd)
+        mid = await self.snapshot(0.4)
+        fb = await self._watch(i, REV, t_fwd)
+        fwd = self._moved(ff, i, start["cars"][i])
+        back = self._moved(fb, i, mid["cars"][i]) if i in mid["cars"] else None
+        unit = self.tracker.arrow_len or 1.0
+        if fwd is None:
             rep["problems"].append("Marker lost during forward motion")
             return rep
-        (x0, y0, h0), (x1, y1, _) = mid["cars"][i], after["cars"][i]
-        unit = self.tracker.arrow_len or 1.0
-        along = (x1 - x0) * math.cos(h0) + (y1 - y0) * math.sin(h0)
-        if math.hypot(x1 - x0, y1 - y0) < 0.2 * unit:
+        along, across = fwd
+        if math.hypot(along, across) < 0.2 * unit:
             rep["problems"].append("No forward motion detected")
             return rep
+        if back is not None and math.hypot(*back) > 0.2 * unit and along * back[0] > 0:
+            rep["problems"].append("Forward and reverse were seen moving the same way: "
+                                   "the marker must be flat and clearly tapered")
+            return rep
         rep["arrow_forward_ok"] = along > 0
+        if abs(across) > 0.7 * math.hypot(along, across):
+            rep["warnings"].append("The car moved sideways relative to its marker: align the triangle "
+                                   "with the car's direction of travel")
         rep["speed_cl"] = round(abs(along) / unit / t_fwd, 2)
         if arrow_cm:
             rep["speed_cm_s"] = round(rep["speed_cl"] * arrow_cm, 1)
+            fast = max(rep["speed_cm_s"] / DESIGN_SPEED_CM_S, rep["turn_rate"] / DESIGN_TURN_RATE)
+            if fast > 1.6:
+                rep["warnings"].append(
+                    f"About {fast:.1f}x faster than the controller's design speed "
+                    f"({DESIGN_SPEED_CM_S:.0f} cm/s, {DESIGN_TURN_RATE:.0f} rad/s). For finer control, in "
+                    f"cutebot_ble.ts multiply FWD by about {DESIGN_SPEED_CM_S / rep['speed_cm_s']:.2f} and "
+                    f"SPIN by about {DESIGN_TURN_RATE / rep['turn_rate']:.2f}, then re-flash")
+        flips = self.tracker.flip_rate(i)
+        rep["flip_rate"] = round(flips, 2)
+        if flips > 0.05:
+            rep["warnings"].append(f"Marker read back to front in {flips:.0%} of frames (corrected "
+                                   "automatically); a flat, clearly tapered triangle is more reliable")
         rep["ok"] = not rep["problems"]
         return rep
 

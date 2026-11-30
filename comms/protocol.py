@@ -10,6 +10,9 @@ Laptop -> one bot
                           name. A bot with no ID ignores commands and pings, so a
                           rebooted car can never drive with the wrong ID.
 
+Laptop -> one bot (continued)
+    T<id>:<ms>            sensor telemetry every <ms> milliseconds (50..2000), 0 = off.
+
 Laptop -> all bots
     C<seq>:<a0>..<aN-1>   one command line, the same for every bot; one slot per
                           robot, 1..MAX_BOTS slots (any number of cars).
@@ -23,6 +26,11 @@ Laptop -> all bots
 
 Bots -> laptop
     R<id>:<n>             reply to ping n.
+    Y<id>:<mx>,<my>,<mz>,<cm>
+                          telemetry: magnetic field in microtesla along the board's
+                          x, y, z axes, and the ultrasonic distance ahead in cm
+                          (0 = no echo). Raw field, so the laptop works out the
+                          heading itself whatever way the board is mounted.
 
 Bot rules (implemented in firmware/cutebot_ble.ts, mirrored by BotReceiver below):
   * stop and forget its ID when the BLE link drops;
@@ -90,6 +98,27 @@ def encode_ping(bot_id: int, n: int) -> str:
     return f"P{bot_id}:{n % SEQ_MOD}"
 
 
+def encode_telemetry(bot_id: int, period_ms: int) -> str:
+    """Ask bot <id> for sensor telemetry every period_ms (0 = stop)."""
+    period_ms = 0 if period_ms <= 0 else max(50, min(2000, int(period_ms)))
+    return f"T{bot_id}:{period_ms}"
+
+
+def parse_telemetry(line: str) -> Optional[tuple[int, int, int, int, int]]:
+    """'Y0:-12,40,-33,57' -> (bot, mx, my, mz, cm)."""
+    if not line.startswith("Y"):
+        return None
+    head, sep, tail = line[1:].partition(":")
+    parts = tail.split(",")
+    if not sep or not head.isdigit() or len(parts) != 4:
+        return None
+    try:
+        mx, my, mz, cm = (int(v) for v in parts)
+    except ValueError:
+        return None
+    return int(head), mx, my, mz, cm
+
+
 def encode_assign(bot_id: int) -> str:
     if not 0 <= bot_id < MAX_BOTS:
         raise ValueError(f"bad robot id {bot_id}")
@@ -155,6 +184,7 @@ class BotReceiver:
     action: int = 0                       # what the motors are doing now
     last_seq: int = -1
     last_cmd_ms: float = -1e12
+    telemetry_ms: int = 0                 # requested sensor telemetry period, 0 = off
     log: list = field(default_factory=list)   # (now_ms, action) on every change
 
     def _set(self, now_ms: float, action: int) -> None:
@@ -175,6 +205,10 @@ class BotReceiver:
             return None                   # unassigned: never move
         if (ping := parse_id_num(line, "P")) is not None:
             return f"R{self.bot_id}:{ping[1]}" if ping[0] == self.bot_id else None
+        if (tel := parse_id_num(line, "T")) is not None:
+            if tel[0] == self.bot_id:
+                self.telemetry_ms = 0 if tel[1] == 0 else max(50, min(2000, tel[1]))
+            return None
         cmd = parse_command(line)
         if cmd is None:
             return None
@@ -191,6 +225,7 @@ class BotReceiver:
         """BLE link dropped: stop and wait to be re-assigned."""
         self._set(now_ms, 0)
         self.bot_id = None
+        self.telemetry_ms = 0
 
     def tick(self, now_ms: float) -> None:
         """Watchdog: call periodically (firmware does every 20 ms)."""

@@ -55,6 +55,23 @@ class Decoding(unittest.TestCase):
         sm.on_packet(bytes([1, 255, 255, 255, 255, 255, 255]), 9.0)   # car not seen
         self.assertIsNone(sm.latest.robots[0])
 
+    def test_front_back_flips_corrected(self):
+        """The page reads the marker back to front in 25% of frames; a car turning
+        steadily must still be reported with the right heading every frame."""
+        core = SimCore(1, seed=2, flip_prob=0.25, dropout=0.0, cars=[(0.8, 0.6, 0.0)], obj=(0.1, 1.1))
+        core.arrow_backwards = {0}                            # even the first sightings flipped
+        tr = Tracker()
+        wrong = 0
+        for k in range(250):
+            if k == 4:
+                core.arrow_backwards = set()
+            core.cars[0][2] = math.remainder(k * 0.08 * 3.0, 2 * math.pi)
+            tr.on_packet(core.packet(), k * 0.08)
+            err = math.remainder(tr.latest.robots[0].heading - core.cars[0][2], 2 * math.pi)
+            wrong += k > 20 and abs(err) > math.pi / 2
+        self.assertEqual(wrong, 0)
+        self.assertAlmostEqual(tr.flip_rate(0), 0.25, delta=0.1)
+
     def test_tracker_unit(self):
         tr = Tracker()
         tr.on_packet(NODE_PACKET, 0.0)
@@ -134,6 +151,18 @@ class CameraGeometry(unittest.TestCase):
         ratio = math.dist(fa, fc) / math.dist(fa, fb)          # real: 0.9 m / 0.6 m
         self.assertAlmostEqual(ratio, 1.5, delta=0.12)
 
+    def test_needs_coverage_of_the_picture(self):
+        rng = random.Random(0)
+        core = SimCore(1, seed=0, camera=TILTED, len_noise=0.06, dropout=0.0)
+        tr = Tracker()
+        for _ in range(400):                                  # car only ever in one corner
+            core.cars[0] = [*core.to_world(rng.uniform(0.15, 0.4), rng.uniform(0.12, 0.35)),
+                            rng.uniform(-math.pi, math.pi)]
+            tr.on_packet(core.packet(), 0.0)
+        rep = tr.recalibrate()
+        self.assertFalse(rep["accepted"])
+        self.assertIn("too small a part", rep["reason"])
+
     def test_no_tilt_leaves_identity(self):
         _, tr = self._sightings(None)
         rep = tr.recalibrate()
@@ -146,6 +175,110 @@ class CameraGeometry(unittest.TestCase):
         vb = ViewBounds(r, 0.05, [0.0, 0.0, 0.1, 0.0])
         x, y = vb.clamp(*r.map(0.6, 0.98))                  # near the top edge
         self.assertAlmostEqual(r.to_image(x, y)[1], 1 - 0.05 - 0.1, places=6)
+
+
+class CarSensors(unittest.TestCase):
+    def _spin(self, core, turns=2.0, n=60):
+        from sensors import Sample
+        out = []
+        for k in range(n):
+            core.cars[0][2] = math.remainder(0.4 + k * 2 * math.pi * turns / n, 2 * math.pi)
+            core.receivers[0].action = ROT_L
+            out.append(Sample(k * 0.1, 0, core.magnetometer(0), 0))
+        core.receivers[0].action = STOP
+        return out
+
+    def test_compass_from_raw_field_of_an_upright_board(self):
+        from sensors import Compass
+        core = SimCore(1, seed=3, cars=[(0.8, 0.6, 0.4)], obj=(0.2, 1.1), mag_motor=(0, 0, 0))
+        c = Compass()
+        rep = c.fit_spin(self._spin(core))
+        self.assertAlmostEqual(rep["horizontal_field_uT"], 22.0 * 1.07, delta=2.5)
+        self.assertGreaterEqual(rep["coverage_pct"], 90)
+        heads = [math.remainder(k * 2.1, 2 * math.pi) for k in range(60)]
+        mags = []
+        for h in heads:
+            core.cars[0][2] = h
+            mags.append(core.magnetometer(0))
+        al = c.align(mags, heads)
+        self.assertTrue(al["direction_agrees_with_spin"])
+        self.assertLess(al["rms_deg"], 3.5)
+
+    def test_motor_interference_shows_up(self):
+        from sensors import Compass
+        core = SimCore(1, seed=3, cars=[(0.8, 0.6, 0.4)], obj=(0.2, 1.1), mag_noise=0.0)
+        c = Compass()
+        c.fit_spin(self._spin(core))
+        still = c.heading(core.magnetometer(0))
+        core.receivers[0].action = FWD
+        moving = c.heading(core.magnetometer(0))
+        self.assertGreater(abs(math.degrees(math.remainder(moving - still, 2 * math.pi))), 3)
+
+    def test_motors_off_stops_avoid_the_motor_field(self):
+        """As on the real car: calibrating from stops (motors off) is accurate;
+        a continuous spin carries the motors' field; field_shift measures it."""
+        from sensors import Compass
+        core = SimCore(1, seed=4, cars=[(0.8, 0.6, 0.4)], obj=(0.2, 1.1), mag_motor=(4.0, 0.0, -3.0))
+        stops = []
+        for k in range(16):
+            core.cars[0][2] = math.remainder(0.4 + k * 0.5, 2 * math.pi)
+            stops.append(core.magnetometer(0))
+        heads = [math.remainder(k * 2.1, 2 * math.pi) for k in range(60)]
+        mags = []
+        for h in heads:
+            core.cars[0][2] = h
+            mags.append(core.magnetometer(0))
+        good, bad = Compass(), Compass()
+        self.assertEqual(good.fit_spin(stops)["method"], "ellipse")
+        bad.fit_spin(self._spin(core))
+        self.assertLess(good.align(mags, heads)["rms_deg"], 3.5)
+        self.assertGreater(bad.align(mags, heads)["rms_deg"], good.align(mags, heads)["rms_deg"] + 3)
+        spin = self._spin(core)
+        self.assertAlmostEqual(good.field_shift(spin)["shift_uT"], 5.0 * 1.07, delta=1.5)
+        self.assertAlmostEqual(good.spin_rate(spin), 2 * math.pi * 2.0 / 6.0, delta=0.15)   # 2 turns in 6 s
+
+    def test_ultrasonic_wild_readings_are_ignored(self):
+        from sensors import Sample, median_cm, sonar_line, sonar_stats
+        s = [Sample(k, 0, (0, 0, 0), v) for k, v in enumerate([20, 21, 80, 20, 0, 21, 20])]
+        self.assertEqual(median_cm(s[:3]), 21)
+        st = sonar_stats(s, 20)
+        self.assertLess(abs(st["error_cm"]), 1)
+        self.assertGreater(st["wild_pct"], 0)
+        line = sonar_line([{"actual_cm": a, "mean_cm": 0.9 * a + 4} for a in (10, 20, 30, 50)])
+        self.assertAlmostEqual(line["scale"], 0.9, delta=0.01)
+        self.assertAlmostEqual(line["offset_cm"], 4.0, delta=0.1)
+
+    def test_ultrasonic_reads_the_gap_ahead(self):
+        core = SimCore(1, seed=0, cars=[(0.5, 0.5, 0.0)], obj=(0.8, 0.5), obj_radius=0.05, sonar_noise=0.0)
+        self.assertEqual(core.sonar_cm(0), int((0.8 - 0.05 - 0.5 - 0.05) * 100))
+        core.cars[0][2] = math.pi / 2                                     # object now off to the side
+        self.assertEqual(core.sonar_cm(0), 0)
+
+    def test_telemetry_streams_on_request(self):
+        from sensors import Telemetry
+
+        async def go():
+            core = SimCore(1, seed=1, cars=[(0.5, 0.5, 0.0)], obj=(0.8, 0.5))
+            world = SimWorld(core, lambda raw, t: None)
+            tel = Telemetry(world)
+            await world.start()
+            try:
+                await asyncio.sleep(0.3)
+                none_yet = len(tel.samples)
+                await tel.start([0], 100)
+                got = await tel.collect(0, 1.0)
+                await tel.stop([0])
+                await asyncio.sleep(0.3)
+                n_after = len(tel.samples)
+                await asyncio.sleep(0.5)
+                return none_yet, got, n_after, len(tel.samples)
+            finally:
+                await world.stop()
+        none_yet, got, n_after, n_later = asyncio.run(go())
+        self.assertEqual(none_yet, 0)
+        self.assertGreaterEqual(len(got), 7)
+        self.assertGreater(got[-1].cm, 0)
+        self.assertEqual(n_after, n_later)                                # stopped
 
 
 class LostCars(unittest.TestCase):
@@ -251,6 +384,26 @@ class RealTimeSim(unittest.TestCase):
         self.assertFalse(rep["arrow_forward_ok"])
         self.assertTrue(params.turn_flip)
         self.assertAlmostEqual(params.heading_offset[0], math.pi)
+
+    def test_car_check_not_fooled_by_flipping_marker(self):
+        core = SimCore(1, seed=1, cars=self.CARS[:1], obj=(1.2, 0.9), flip_prob=0.3)
+
+        async def check(r, c):
+            rep = await r.check_car(0, arrow_cm=9)
+            r.apply_checks([rep])
+            return rep, r.params.turn_flip
+        rep, turn_flip = realtime(core, check)
+        self.assertTrue(rep["ok"], rep)
+        self.assertTrue(rep["turn_left_ok"])
+        self.assertFalse(turn_flip)                           # the old check flipped this
+        self.assertTrue(any("back to front" in w for w in rep["warnings"]))
+
+    def test_car_check_advises_slower_firmware_for_fast_car(self):
+        core = SimCore(1, seed=1, cars=self.CARS[:1], obj=(1.2, 0.9), speed=0.52, turn_rate=6.7)
+        rep = realtime(core, lambda r, c: r.check_car(0, arrow_cm=9))
+        self.assertTrue(rep["ok"], rep)
+        self.assertTrue(rep["turn_left_ok"])                  # 6.7 rad/s: no wrap-around error
+        self.assertTrue(any("faster than the controller" in w for w in rep["warnings"]))
 
     def test_car_check_finds_swapped_names(self):
         rep = realtime(SimCore(2, seed=1, cars=self.CARS, obj=(0.9, 0.3)),
