@@ -430,5 +430,121 @@ class RealTimeSim(unittest.TestCase):
         self.assertTrue(res["success"], res)
 
 
+class SensorFusion(unittest.TestCase):
+    """The cars' compass and ultrasonic sensor backing up the camera."""
+
+    @staticmethod
+    def _sensors(core, n=1):
+        from types import SimpleNamespace
+        from sensors import CarSensors
+        from sim import still_compass_readings
+        S = CarSensors(n, SimpleNamespace(samples=[]), sonar_line=(1.0, 0.0))
+        for i in range(n):
+            S.compass[i].fit_spin(still_compass_readings(core, i))
+        return S
+
+    @staticmethod
+    def _readings(S, core, times, i=0):
+        from sensors import Sample
+        S.tel.samples.extend(Sample(t, i, core.magnetometer(i), 0) for t in times)
+
+    def test_calibration_alignment_ignores_back_to_front_markers(self):
+        from sensors import Compass, wrap
+        from sim import still_compass_readings
+        core = SimCore(1, seed=5, cars=[(0.5, 0.5, 0.3)], obj=(0.2, 1.1), mag_motor=(0, 0, 0))
+        mags = still_compass_readings(core, 0)
+        heads = [math.remainder(0.3 + k * 2 * math.pi / 16, 2 * math.pi) for k in range(len(mags))]
+        cams = [wrap(h + math.pi) if k in (3, 9) else h for k, h in enumerate(heads)]
+        c = Compass()
+        c.fit_spin(mags)
+        al = c.align(mags, cams, reject_deg=45)
+        self.assertEqual(al["rejected"], 2)
+        self.assertLess(al["rms_deg"], 4)
+
+    def test_compass_zero_comes_from_driving_not_from_markers(self):
+        from sensors import wrap
+        h = 0.7
+        core = SimCore(1, seed=2, cars=[(0.5, 0.5, h)], obj=(0.2, 1.1), mag_motor=(0, 0, 0))
+        S = self._sensors(core)
+        self._readings(S, core, [0.1 * k for k in range(12)])
+        S.learn(0, wrap(h + math.pi), 0.3, False)          # a marker reading cannot set the zero
+        self.assertFalse(S.ready(0))
+        for t in (0.3, 0.6, 0.9):                            # three straight drives can
+            S.learn_motion(0, h, t)
+        self.assertTrue(S.ready(0))
+        self.assertLess(abs(math.degrees(wrap(S.heading_at(0, 0.6, False) - h))), 5)
+        self.assertTrue(S.flipped(0, wrap(h + math.pi), 0.6, False))
+        self.assertFalse(S.flipped(0, h + 0.2, 0.6, False))
+        S.learn_motion(0, wrap(h + math.pi), 0.3)           # two drives say the zero is back to
+        S.learn_motion(0, wrap(h + math.pi), 0.6)           # front: it is turned round
+        self.assertEqual(S.turned_round[0], 1)
+        self.assertGreater(abs(math.degrees(wrap(S.heading_at(0, 0.6, False) - h))), 170)
+
+    def test_back_to_front_marker_is_turned_round(self):
+        from sensors import wrap
+        core = SimCore(1, seed=2, cars=[(0.5, 0.5, 0.0)], obj=(0.2, 1.1), mag_motor=(0, 0, 0))
+        S = self._sensors(core)
+        S.set_offset(0, wrap(0.0 - S._raw(0, core.magnetometer(0))))
+        self._readings(S, core, [0.1 * k for k in range(10)])
+        tr, brain = Tracker(), DemoBrain(1, PushParams(), goal_img=(1.1, 0.5), sensors=S)
+        tr.on_packet(LostCars._pkt((0.5, 0.5, math.pi)), 0.5)   # camera: facing the other way
+        brain.decide(tr, 0.5)
+        self.assertEqual(brain.stats["flips_fixed"], [1])
+        self.assertLess(abs(brain._last[0][0].heading), 0.2)
+
+    def test_car_lost_driving_out_of_view_turns_back_by_compass(self):
+        from sensors import wrap
+        core = SimCore(1, seed=2, cars=[(1.2, 0.5, 0.0)], obj=(0.2, 1.1), mag_motor=(0, 0, 0))
+        S = self._sensors(core)
+        S.set_offset(0, wrap(0.0 - S._raw(0, core.magnetometer(0))))
+        self._readings(S, core, [0.1 * k for k in range(20)])
+        tr, brain = Tracker(), DemoBrain(1, PushParams(), goal_img=(0.3, 0.5), sensors=S)
+        tr.on_packet(LostCars._pkt((1.2, 0.5, 0.0)), 0.0)       # near the right edge, facing out
+        brain.decide(tr, 0.0)
+        brain.ctrl._hist[0].clear()
+        brain.ctrl._hist[0].append((-1.0, FWD))                 # driving forward
+        tr.on_packet(LostCars._pkt(None), 1.2)
+        a, info = brain.decide(tr, 1.2)
+        self.assertEqual(info["track"], ["returning (compass)"])
+        self.assertIn(a[0], (ROT_L, ROT_R))                     # turning round toward the middle
+
+    def test_ultrasonic_keeps_track_of_a_hidden_object(self):
+        from types import SimpleNamespace
+        from sensors import CarSensors, Sample
+        S = CarSensors(1, SimpleNamespace(samples=[]), sonar_line=(1.0, 0.0))
+        params = PushParams.from_cm(9.0, 10.0, 9.0, 14.0, 14.0)
+        tr, brain = Tracker(), DemoBrain(1, params, goal_img=(1.1, 0.8), sensors=S)
+        car, obj = (0.4, 0.5, 0.0), (0.6, 0.5)
+        tr.on_packet(LostCars._pkt(car, target=obj), 0.0)
+        brain.decide(tr, 0.0)
+        L = tr.arrow_len
+        gap_cm = (obj[0] - params.object_depth / 2 * L - (car[0] + params.car_length / 2 * L)) / L * 9.0
+        S.tel.samples.extend(Sample(0.6 + 0.1 * k, 0, (0, 0, 0), round(gap_cm)) for k in range(5))
+        tr.on_packet(LostCars._pkt(car, target=None), 1.0)      # object hidden from the camera
+        _, info = brain.decide(tr, 1.0)
+        self.assertEqual(info["object_track"], "ultrasonic")
+        self.assertAlmostEqual(brain._last_obj[0][0], obj[0], delta=0.01)
+        S.tel.samples.extend(Sample(1.3 + 0.1 * k, 0, (0, 0, 0), 60) for k in range(4))
+        tr.on_packet(LostCars._pkt(car, target=None), 1.7)      # reading something else: ignored
+        _, info = brain.decide(tr, 1.7)
+        self.assertEqual(info["object_track"], "held")
+
+    def test_sensors_help_when_markers_stay_back_to_front(self):
+        """Simulated real compass (stretched field, motor shift, jumps) and
+        flips lasting 2 s: with sensors every run succeeds, much faster."""
+        mag = dict(mag_h=20.0, mag_scale=(1.0, 1.0, 1.35), mag_jump=(0.3, 2.5), sonar_wild=0.07)
+        times = {False: [], True: []}
+        for seed in range(6):
+            for sens in (False, True):
+                core = SimCore(1, seed=seed, arrow_len=0.09, car_radius=0.05, obj_radius=0.07,
+                               flip_prob=0.03, flip_frames=25, **mag)
+                r = simulate(core, PushParams.from_cm(9.0, 10.0, 9.0, 14, 14),
+                             core.random_goal(random.Random(seed)), seconds=150, sensors=sens)
+                if sens:
+                    self.assertTrue(r["success"], seed)
+                times[sens].append(r["time"])
+        self.assertLess(sum(times[True]), 0.6 * sum(times[False]))
+
+
 if __name__ == "__main__":
     unittest.main()

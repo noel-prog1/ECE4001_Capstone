@@ -6,24 +6,26 @@ Open **`swarm_demo.ipynb`** and run it top to bottom. `MODE = "sim"` needs no ha
 phone arrow page ─BLE─▶ scene.Tracker ─────────▶ controller.DemoBrain ─▶ protocol line ─BLE─▶ cars
  1 triangle / car        decode, remove camera     memory, recovery,       "C123:154"        (firmware/cutebot_ble.ts)
  + Target on object      tilt (Rectifier)          approach/align/push
+                                                          ▲
+cars' compass + ultrasonic ─BLE─▶ sensors.CarSensors ─────┘  (telemetry "Y<id>:…")
 ```
 
 | File | What it does |
 |---|---|
-| `swarm_demo.ipynb` | The demo: connect → camera → car check → goal → run → results |
+| `swarm_demo.ipynb` | The demo: connect → camera → car check → compass → goal → run → results |
 | `scene.py` | Decodes arrow-page packets (front *i* belongs to car *i*). `Rectifier` learns the camera's tilt; `ViewBounds` is the usable part of the picture. |
-| `controller.py` | Cooperative push for any number of cars, in floor coordinates. Predicts each car's pose from the commands sent since the frame, keeps lost cars and the object on their last-seen positions, makes lost cars retrace their path, and learns where cars leave the picture. |
-| `runner.py` | Live loop (one command every 140 ms; stops on stale camera data), car check, calibration drive, goal teaching. |
-| `sim.py` | Simulated cars, object and camera: same packets, same firmware rules, policy-simulator speeds. The camera can be tilted, with far markers too small to detect, darker patches and the object hiding cars. |
+| `controller.py` | Cooperative push for any number of cars, in floor coordinates. Predicts each car's pose from the commands sent since the frame, keeps lost cars and the object on their last-seen positions, makes lost cars retrace their path, and learns where cars leave the picture. With `sensors`, also uses each car's compass and ultrasonic sensor (below). |
+| `runner.py` | Live loop (one command every 140 ms; stops on stale camera data), car check, compass calibration, goal teaching. |
+| `sim.py` | Simulated cars, object and camera: same packets, same firmware rules, policy-simulator speeds. The camera can be tilted, with far markers too small to detect, darker patches, the object hiding cars and markers read back to front for seconds at a time. Each car has a simulated compass (with the real car's motor effects and sudden offset jumps) and ultrasonic sensor. |
 | `plot.py` | Top-down pictures, in floor coordinates |
 | `jitter_test.py` | Measures tracking jitter and recommends `SMOOTH` |
 | `sensor_test.ipynb` | Tests the car's own compass and ultrasonic sensor; saves every reading to `runs/sensor_test_*.json` |
-| `sensors.py` | Compass heading from the raw magnetometer (works with the board upright), ultrasonic filtering |
+| `sensors.py` | Compass heading from the raw magnetometer (works with the board upright), ultrasonic filtering, and `CarSensors`: each car's compass and ultrasonic state for the controller |
 | `test_demo.py` | `python -m unittest -v test_demo` |
 
 **Markers.** Each car carries one long solid triangle (about 2:1), tip forward, centred, with a different colour per car. The object carries the page's **Target** colour. The goal is taught by placing the object at the destination and running the goal cell.
 
-**Physical setup that matters** (from the first real test): the marker must lie **flat and level**, mounted on a card across the top of the car rather than bent over the upright micro:bit. The object should be **low**: a tall cup hides cars behind it and appears shifted when viewed at an angle. The camera should be **high and pointing as straight down as possible**, covering about 1.2 m of floor.
+**Physical setup that matters** (from the first real test): the marker must lie **flat and level**, mounted on a card across the top of the car rather than bent over the upright micro:bit. The object should be a box **as low as the ultrasonic sensors allow**: a tall cup hides cars behind it and appears shifted when viewed at an angle. The camera should be **high and pointing as straight down as possible**, covering about 1.2 m of floor.
 
 **Car check.** Each car turns left then right, then drives forward and back. Turns are summed frame by frame, so readings can't wrap around, and every direction is cross-checked by its opposite. Consistent results correct reversed motors or a backwards triangle in software; inconsistent readings are reported instead of changing a setting. The check measures turn rate and speed, suggests firmware `FWD`/`SPIN` changes for cars much faster than the 20 cm/s / 3 rad/s design speed, and reports how often the marker is read back to front.
 
@@ -33,10 +35,27 @@ phone arrow page ─BLE─▶ scene.Tracker ─────────▶ contr
 
 **When tracking drops out.**
 - **Brief loss** (glare, shadow, behind the object): the car keeps going on its last-seen position, predicted forward from its commands, for up to 0.8 s. The object's last position is held for up to 3 s.
-- **Longer loss:** the car retraces its path back to where it was last seen, then turns on the spot in steps until the camera finds it.
+- **Longer loss:** the car retraces its path back to where it was last seen, then turns on the spot in steps, then backs up a little and looks again, for up to 25 s.
 - **Leaving the picture:** a car lost while driving toward an edge marks that edge, and later targets keep further from it for the rest of the session.
 
-**Car sensors (being evaluated).** The firmware can stream the raw magnetic field and the ultrasonic distance (`T<id>:<ms>` → `Y<id>:…`). Results from two real runs (one car, `runs/sensor_test_*_ble.json`):
+**Car sensors in the demo** (`SENSORS = True`). Every car streams its raw magnetic field and ultrasonic distance about 8 times a second (`T<id>:<ms>` → `Y<id>:…`).
+- **Calibration** (notebook step 4): all cars turn on the spot in short steps and read the compass at each stop with the motors off; the camera's headings at the stops set each compass's zero (back-to-front marker readings left out).
+- **During the run** the zero is kept aligned whenever the camera sees a car clearly while it is not turning. It is also checked against the direction the car actually drives, which can never be back to front: if two straight drives disagree with the compass by more than 120°, its zero is turned round.
+- **Back-to-front markers:** a camera heading more than 110° from the compass is turned round.
+- **Brief dropouts:** a coasting car steers by its compass heading.
+- **Driving out of view:** the car turns toward the middle of the view by compass and drives back (position dead-reckoned from its commands), going round the object.
+- **Hidden object:** a car facing the object whose ultrasonic reading roughly agrees with where the object should be (within 8 cm or 35%) updates its position, so an object being pushed is followed.
+
+Simulated benefit (100 layouts per cell, hard tilted camera, compass with the real car's errors; successes and median time):
+
+| Condition | 1 car: off → on | 3 cars: off → on |
+|---|---|---|
+| No back-to-front markers | 100 → 100 (16 s) | 100 → 99 |
+| Markers back to front for 2 s at a time | 87 (48 s) → 95 (31 s) | 92 (37 s) → 97 (30 s) |
+| Same for 4 s at a time | 91 (57 s) → 97 (30 s) | 92 (36 s) → 96 (25 s) |
+| 2 s flips, cars turn at 2 rad/s, controller assumes 3 | 80 (68 s) → 95 (45 s) | 92 (45 s) → 99 (35 s) |
+
+**Sensor measurements** (`sensor_test.ipynb`, two real runs with one car, `runs/sensor_test_*_ble.json`):
 - **Compass:** steady to 1.3–2.5° while still. Calibrated with the motors off, it agrees with the camera to 9° rms (near 12°, middle 7.5°, far 8.4°). The worst single reading was 25° off.
   - At the far spot, the camera's own heading was the jumpier of the two.
   - The car's own magnetic offset sometimes jumps by 3–4 µT (8–16°) after the motors run, so the compass needs to be re-aligned to the camera regularly.
@@ -55,5 +74,7 @@ phone arrow page ─BLE─▶ scene.Tracker ─────────▶ contr
 | Tilted camera (far side 0.56× size), far markers undetectable, dark patch, object hides cars: **old behaviour** (40 layouts) | 5% | 12% |
 | Same, current version, no calibration | 98 | 97 |
 | Same, current version, with calibration | 95 | 100 |
+
+(Before the car sensors and the longer search for lost cars; see the table above for those.)
 
 Real cars will need tuning: see `PushParams`.

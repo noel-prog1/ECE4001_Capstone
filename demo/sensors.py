@@ -216,18 +216,28 @@ class Compass:
     def heading(self, mag) -> float:
         return wrap(self.sign * self.raw_angle(mag) + self.offset)
 
-    def align(self, mags: Sequence, ref: Sequence[float]) -> dict:
+    def align(self, mags: Sequence, ref: Sequence[float], reject_deg: Optional[float] = None) -> dict:
         """Match compass zero (and, if needed, direction) to reference headings
-        (e.g. the camera's). Returns the error statistics in degrees."""
+        (e.g. the camera's). Returns the error statistics in degrees. With
+        reject_deg, pairs further off than that (e.g. a marker read back to
+        front) are left out of a second pass; 'rejected' counts them."""
         best = None
         for sign in (self.sign, -self.sign):
             raw = [sign * self.raw_angle(m) for m in mags]
             off = circ_mean([wrap(r - a) for r, a in zip(ref, raw)])
+            if reject_deg is not None:
+                keep = [k for k, (r, a) in enumerate(zip(ref, raw))
+                        if abs(math.degrees(wrap(a + off - r))) <= reject_deg]
+                if len(keep) >= max(3, len(raw) // 2):
+                    off = circ_mean([wrap(ref[k] - raw[k]) for k in keep])
             err = [math.degrees(wrap(a + off - r)) for a, r in zip(raw, ref)]
-            rms = math.sqrt(sum(e * e for e in err) / len(err))
-            if best is None or rms < best["rms_deg"]:
-                best = {"sign": sign, "offset": off, "rms_deg": round(rms, 1),
-                        "max_deg": round(max(abs(e) for e in err), 1), "errors_deg": err}
+            used = [e for e in err if reject_deg is None or abs(e) <= reject_deg] or err
+            rms = math.sqrt(sum(e * e for e in used) / len(used))
+            if best is None or (len(used), -rms) > (best["_used"], -best["rms_deg"]):
+                best = {"sign": sign, "offset": off, "rms_deg": round(rms, 1), "_used": len(used),
+                        "max_deg": round(max(abs(e) for e in used), 1), "errors_deg": err,
+                        "rejected": len(err) - len(used)}
+        best.pop("_used")
         best["direction_agrees_with_spin"] = best["sign"] == self.sign
         self.sign, self.offset = best["sign"], best["offset"]
         return best
@@ -273,6 +283,165 @@ def sonar_line(rows: Sequence[dict]) -> Optional[dict]:
     res = a[:, 1] - (scale * a[:, 0] + offset)
     return {"scale": round(float(scale), 3), "offset_cm": round(float(offset), 1),
             "worst_residual_cm": round(float(np.abs(res).max()), 1)}
+
+
+# Ultrasonic straight-line correction measured on the real car (guvop):
+# reading = SONAR_SCALE * gap + SONAR_OFFSET_CM, within 1 cm from 10 to 50 cm.
+SONAR_SCALE, SONAR_OFFSET_CM = 0.907, 4.2
+
+
+class CarSensors:
+    """Every car's compass and ultrasonic sensor, for the live controller.
+
+    Compass: each car's Compass (fitted by the calibration turns) gives a raw
+    heading. Its zero relative to the camera is set when calibrating and then
+    kept up to date whenever the camera sees the car clearly while it is not
+    turning, separately for motors off and on (running motors shift the field).
+    This also absorbs the sudden 8-16 degree jumps seen on the real car after
+    the motors run. A sighting more than LEARN_MAX_DEG off is never learned from
+    (it is a marker read back to front, which flipped() detects). Without a
+    calibration, the zero is set from the direction cars drive in
+    (learn_motion), which cannot be back to front.
+
+    Ultrasonic: the median of the latest readings, converted to the gap ahead
+    of the car with the measured straight-line correction.
+
+    `telemetry` only needs a `samples` list of Sample in arrival order."""
+
+    TEL_DELAY = 0.05            # s from measurement to arrival at the laptop
+    ALPHA = 0.3                 # how fast the camera alignment follows changes
+    LEARN_MAX_DEG = 60.0
+    FLIP_DEG = 110.0
+
+    def __init__(self, n: int, telemetry, compasses: Optional[list] = None,
+                 sonar_line: tuple[float, float] = (SONAR_SCALE, SONAR_OFFSET_CM)) -> None:
+        self.n, self.tel = n, telemetry
+        self.compass = compasses or [Compass() for _ in range(n)]
+        self.sonar_scale, self.sonar_offset = sonar_line
+        self.offset: list[dict] = [{} for _ in range(n)]          # "off" / "on" -> radians
+        self._init: list[list] = [[] for _ in range(n)]
+        self._contra = [0] * n
+        self.learned = [0] * n
+        self.rejected = [0] * n
+        self.turned_round = [0] * n
+
+    # -- readings ----------------------------------------------------------------
+    def window(self, i: int, t0: float, t1: float = math.inf) -> list[Sample]:
+        """Samples of car i that arrived between t0 and t1, oldest first."""
+        out = []
+        for s in reversed(self.tel.samples):
+            if s.t < t0:
+                break
+            if s.bot == i and s.t <= t1:
+                out.append(s)
+        return out[::-1]
+
+    def latest(self, i: int, now: float, max_age: float = 0.5) -> Optional[Sample]:
+        got = self.window(i, now - max_age, now)
+        return got[-1] if got else None
+
+    # -- compass -------------------------------------------------------------------
+    def calibrated(self, i: int) -> bool:
+        return self.compass[i].fitted
+
+    def ready(self, i: int) -> bool:
+        return self.compass[i].fitted and bool(self.offset[i])
+
+    def set_offset(self, i: int, offset: float) -> None:
+        """Zero from a calibration against the camera (motors off)."""
+        self.offset[i] = {"off": offset}
+
+    def _raw(self, i: int, mag) -> float:
+        return self.compass[i].sign * self.compass[i].raw_angle(mag)
+
+    def _offset(self, i: int, moving: bool) -> Optional[float]:
+        o = self.offset[i]
+        return o.get("on" if moving else "off", o.get("off" if moving else "on"))
+
+    def _sample_at(self, i: int, t: float, tol: float = 0.15) -> Optional[Sample]:
+        got = self.window(i, t - tol + self.TEL_DELAY, t + tol + self.TEL_DELAY)
+        return min(got, key=lambda s: abs(s.t - self.TEL_DELAY - t)) if got else None
+
+    def heading_at(self, i: int, t: float, moving: bool) -> Optional[float]:
+        """Heading (camera frame) at time t, from the reading measured nearest then."""
+        off = self._offset(i, moving)
+        s = self._sample_at(i, t) if off is not None and self.compass[i].fitted else None
+        return None if s is None else wrap(self._raw(i, s.mag) + off)
+
+    def heading_now(self, i: int, now: float, moving: bool) -> Optional[tuple[float, float]]:
+        """(heading, time it was measured) from the latest reading."""
+        off = self._offset(i, moving)
+        s = self.latest(i, now) if off is not None and self.compass[i].fitted else None
+        return None if s is None else (wrap(self._raw(i, s.mag) + off), s.t - self.TEL_DELAY)
+
+    def flipped(self, i: int, cam_heading: float, t: float, moving: bool) -> bool:
+        """The camera's heading for car i is back to front."""
+        h = self.heading_at(i, t, moving) if self.ready(i) else None
+        return h is not None and abs(wrap(cam_heading - h)) > math.radians(self.FLIP_DEG)
+
+    def learn(self, i: int, cam_heading: float, t: float, moving: bool) -> None:
+        """A clear camera sighting at time t while car i was not turning. Only
+        refines an existing zero: a marker's heading can be back to front, so
+        the zero itself comes from calibration or from learn_motion."""
+        off = self._offset(i, moving)
+        s = self._sample_at(i, t) if off is not None and self.compass[i].fitted else None
+        if s is None:
+            return
+        e = wrap(cam_heading - self._raw(i, s.mag) - off)
+        if abs(e) > math.radians(self.LEARN_MAX_DEG):
+            self.rejected[i] += 1
+            return
+        self.offset[i]["on" if moving else "off"] = wrap(off + self.ALPHA * e)
+        self.learned[i] += 1
+
+    def learn_motion(self, i: int, heading: float, t: float) -> None:
+        """Car i drove straight with heading `heading` around time t, measured
+        from the direction its POSITION moved (not from its marker, so never
+        back to front). Sets the compass zero when there is none (three
+        agreeing drives), and turns it round if two drives in a row say it is
+        back to front."""
+        s = self._sample_at(i, t, tol=0.3) if self.compass[i].fitted else None
+        if s is None:
+            return
+        obs = wrap(heading - self._raw(i, s.mag))
+        off = self._offset(i, True)
+        if off is None:
+            buf = self._init[i]
+            buf.append(obs)
+            del buf[:-3]
+            if len(buf) == 3 and circ_std_deg(buf) < 25.0:
+                self.offset[i]["on"] = circ_mean(buf)
+            return
+        if abs(wrap(obs - off)) > math.radians(120):
+            self._contra[i] += 1
+            if self._contra[i] >= 2:
+                self.offset[i] = {k: wrap(v + math.pi) for k, v in self.offset[i].items()}
+                self._contra[i] = 0
+                self.turned_round[i] += 1
+        else:
+            self._contra[i] = 0
+
+    # -- ultrasonic ------------------------------------------------------------------
+    def sonar_gap_cm(self, i: int, now: float, window: float = 0.45) -> Optional[float]:
+        """Gap ahead of car i (cm), from the median of the latest readings."""
+        m = median_cm(self.window(i, now - window, now))
+        if m is None:
+            return None
+        return max(0.0, (m - self.sonar_offset) / self.sonar_scale)
+
+    # -- upkeep ------------------------------------------------------------------------
+    async def keep_alive(self, link, now: float, period_ms: int = 100) -> None:
+        """Ask again for telemetry from any car that has gone quiet (a car that
+        reconnects forgets the request)."""
+        for i in range(self.n):
+            if self.latest(i, now, 1.5) is None:
+                await link.send_line(protocol.encode_telemetry(i, period_ms))
+
+    def summary(self) -> dict:
+        return {"compass_ready": [self.ready(i) for i in range(self.n)],
+                "offset_deg": [{k: round(math.degrees(v), 1) for k, v in o.items()} for o in self.offset],
+                "learned": list(self.learned), "rejected": list(self.rejected),
+                "turned_round": list(self.turned_round)}
 
 
 VERDICTS = {

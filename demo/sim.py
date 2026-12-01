@@ -56,7 +56,8 @@ class SimCore:
                  mag_offset: tuple = (12.0, -20.0, 7.0), mag_scale: tuple = (1.0, 1.0, 1.15),
                  mag_noise: float = 0.8, mag_motor: tuple = (3.0, 1.5, -2.0),
                  sonar_noise: float = 0.5, sonar_cone_deg: float = 15.0,
-                 sonar_wild: float = 0.0) -> None:
+                 sonar_wild: float = 0.0, flip_frames: int = 1,
+                 mag_jump: tuple = (0.0, 0.0)) -> None:
         self.n = n_cars
         self.rng = random.Random(seed)
         self.arrow_len, self.car_r, self.obj_r = arrow_len, car_radius, obj_radius
@@ -65,12 +66,18 @@ class SimCore:
         self.dropout, self.len_noise, self.min_arrow_px = dropout, len_noise, min_arrow_px
         self.dark_zones, self.occlusion = list(dark_zones), occlusion
         self.cam_height, self.obj_height = cam_height, obj_height
-        self.flip_prob = flip_prob                   # page reports the marker back to front
+        self.flip_prob = flip_prob                   # page reports the marker back to front ...
+        self.flip_frames = max(1, flip_frames)       # ... for this many frames in a row
+        self._flip_left = [0] * n_cars
         self.mag_north, self.mag_h, self.mag_v = mag_north, mag_h, mag_v
         self.mag_offset, self.mag_scale, self.mag_noise = mag_offset, mag_scale, mag_noise
         self.mag_motor = mag_motor                   # field change while the motors run
         self.sonar_noise, self.sonar_cone = sonar_noise, math.radians(sonar_cone_deg)
         self.sonar_wild = sonar_wild                 # chance of a wild reading (real car: ~5-10%)
+        self.mag_jump = mag_jump                     # (chance, uT): the car's own field jumps when its motors stop
+        self._mag_extra = [(0.0, 0.0, 0.0)] * n_cars
+        self._was_moving = [False] * n_cars
+        self.srng = random.Random(seed + 7919)       # sensors: own random numbers, camera unaffected
         self.lifted = False                          # wheels off the floor: motors run, car stays put
         self.motor_flip = motor_flip                 # simulate rotate-left turning clockwise
         self.arrow_backwards = set(arrow_backwards)  # simulate a triangle stuck on backwards
@@ -144,6 +151,12 @@ class SimCore:
             v = self.speed if a in (FWD, FWD_L, FWD_R) else -0.65 * self.speed if a == REV else 0.0
             c[0] += v * dt * math.cos(c[2])
             c[1] += v * dt * math.sin(c[2])
+        if self.mag_jump[0] > 0:
+            for k, r in enumerate(self.receivers):
+                moving = r.action != STOP
+                if self._was_moving[k] and not moving and self.srng.random() < self.mag_jump[0]:
+                    self._mag_extra[k] = tuple(self.srng.gauss(0, self.mag_jump[1]) for _ in range(3))
+                self._was_moving[k] = moving
         for _ in range(2):                           # resolve contacts
             for c in self.cars:                      # car pushes object
                 dx, dy = self.obj[0] - c[0], self.obj[1] - c[1]
@@ -208,7 +221,11 @@ class SimCore:
             x, y, h = self.cars[k]
             x, y = x + g(0, self.pos_noise), y + g(0, self.pos_noise)
             h += g(0, self.heading_noise) + (math.pi if k in self.arrow_backwards else 0.0)
-            if self.rng.random() < self.flip_prob:
+            if self._flip_left[k] > 0:
+                self._flip_left[k] -= 1
+                h += math.pi
+            elif self.rng.random() < self.flip_prob:
+                self._flip_left[k] = self.flip_frames - 1
                 h += math.pi
             hx, hy = math.cos(h) * self.arrow_len / 2, math.sin(h) * self.arrow_len / 2
             r_img, f_img = self.to_view(x - hx, y - hy), self.to_view(x + hx, y + hy)
@@ -237,7 +254,8 @@ class SimCore:
         moving = self.receivers[i].action != STOP
         out = []
         for k in range(3):
-            v = board[k] * self.mag_scale[k] + self.mag_offset[k] + self.rng.gauss(0, self.mag_noise)
+            v = (board[k] * self.mag_scale[k] + self.mag_offset[k] + self._mag_extra[i][k]
+                 + self.srng.gauss(0, self.mag_noise))
             out.append(round(v + (self.mag_motor[k] if moving else 0.0)))
         return out[0], out[1], out[2]
 
@@ -249,9 +267,9 @@ class SimCore:
         d = math.hypot(vx, vy) - self.obj_r
         if abs(math.remainder(math.atan2(vy, vx) - h, 2 * math.pi)) > self.sonar_cone or not 0.02 <= d <= 3.0:
             return 0
-        if self.sonar_wild and self.rng.random() < self.sonar_wild:
-            return self.rng.randint(5, 200)
-        return max(1, int(d * 100 + self.rng.gauss(0, self.sonar_noise)))
+        if self.sonar_wild and self.srng.random() < self.sonar_wild:
+            return self.srng.randint(5, 200)
+        return max(1, int(d * 100 + self.srng.gauss(0, self.sonar_noise)))
 
     def telemetry_line(self, i: int) -> str:
         mx, my, mz = self.magnetometer(i)
@@ -328,24 +346,56 @@ class SimWorld(links.Link):
                 asyncio.get_running_loop().call_later(self.cmd_latency, self._emit, reply)
 
 
+def still_compass_readings(core: SimCore, i: int, stops: int = 16) -> list:
+    """Car i's field at evenly spaced headings, motors off: what the
+    calibration turns collect (the car is put back where it was)."""
+    h0 = core.cars[i][2]
+    out = []
+    for k in range(stops + 4):
+        core.cars[i][2] = math.remainder(h0 + k * 2 * math.pi / stops, 2 * math.pi)
+        out.append(core.magnetometer(i))
+    core.cars[i][2] = h0
+    return out
+
+
 def simulate(core: SimCore, params: PushParams, goal: tuple[float, float], seconds: float = 120,
              period: float = 0.14, cam_period: float = 0.08, cam_latency: float = 0.07,
              cmd_latency: float = 0.015, dt: float = 0.01, smooth: int = 1,
-             tracker: Optional[Tracker] = None, insets: Optional[list] = None) -> dict:
+             tracker: Optional[Tracker] = None, insets: Optional[list] = None,
+             sensors: bool = False, tel_period: float = 0.1, tel_latency: float = 0.06) -> dict:
     """Run camera -> brain -> protocol -> cars -> physics in simulated time.
     `goal` is in image coordinates. Pass a `tracker` to reuse (or collect) a
-    perspective calibration, and `insets` to keep learned edges across runs."""
+    perspective calibration, and `insets` to keep learned edges across runs.
+    sensors=True adds every car's compass and ultrasonic telemetry; the
+    compasses are calibrated from motors-off readings and aligned to the
+    camera during the run."""
     tracker = tracker or Tracker(smooth=smooth)
-    brain = DemoBrain(core.n, params, goal, insets=insets)
+    car_sensors = tel = None
+    if sensors:
+        from types import SimpleNamespace
+        from sensors import CarSensors, Sample
+        tel = SimpleNamespace(samples=[])
+        car_sensors = CarSensors(core.n, tel, sonar_line=(1.0, 0.0))
+        for i in range(core.n):
+            car_sensors.compass[i].fit_spin(still_compass_readings(core, i))
+    brain = DemoBrain(core.n, params, goal, insets=insets, sensors=car_sensors)
     for i, r in enumerate(core.receivers):
         r.handle(protocol.encode_assign(i), 0)
     cams: deque = deque()
     cmds: deque = deque()
+    tels: deque = deque()
     log = []
-    t = next_cam = next_ctl = 0.0
+    t = next_cam = next_ctl = next_tel = 0.0
     seq = 0
     info = {}
     while t < seconds:
+        if tel is not None:
+            if t >= next_tel:
+                for i in range(core.n):
+                    tels.append(Sample(t + tel_latency, i, core.magnetometer(i), core.sonar_cm(i)))
+                next_tel += tel_period
+            while tels and tels[0].t <= t:
+                tel.samples.append(tels.popleft())
         if t >= next_cam:
             cams.append((t + cam_latency, core.packet()))
             next_cam += cam_period
@@ -359,7 +409,7 @@ def simulate(core: SimCore, params: PushParams, goal: tuple[float, float], secon
                         "obj": tuple(core.obj), "actions": actions, "modes": info.get("modes"),
                         "track": info.get("track")})
             if info.get("finished"):
-                return {"success": True, "time": t, "log": log, "info": info}
+                return {"success": True, "time": t, "log": log, "info": info, "stats": brain.stats}
             next_ctl += period
         while cmds and cmds[0][0] <= t:
             line = cmds.popleft()[1]
@@ -368,4 +418,4 @@ def simulate(core: SimCore, params: PushParams, goal: tuple[float, float], secon
         core.tick_watchdogs(t * 1000)
         core.step(dt)
         t += dt
-    return {"success": False, "time": t, "log": log, "info": info}
+    return {"success": False, "time": t, "log": log, "info": info, "stats": brain.stats}

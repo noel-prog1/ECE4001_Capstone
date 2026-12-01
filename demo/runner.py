@@ -2,12 +2,15 @@
 runner.py - the live demo loop and the setup checks. Works the same with real
 cars (links.BleDirectLink + phone) or the simulator (sim.SimWorld).
 
-    runner = DemoRunner(link, tracker, params)
+    runner = DemoRunner(link, tracker, params, sensors=CarSensors(n, Telemetry(link)))
     await runner.wait_for_camera()
     report = await runner.check_car(0)       # right car? turns the right way? arrow forward?
-    cal = await runner.calibrate_camera()    # learn the camera's tilt from a short drive
+    comp = await runner.calibrate_compasses()  # compass of every car, zeroed to the camera
     goal = await runner.teach_goal()         # put the Target marker at the destination
     result = await runner.run(goal)          # push until the object is held at the goal
+
+(calibrate_camera() learns the camera's tilt from a short drive; it was
+unreliable on the real setup and is not used by the notebook.)
 
 Positions handed to the controller are FLOOR coordinates (perspective removed
 once calibrated); the goal is stored in IMAGE coordinates so it stays put if
@@ -25,6 +28,7 @@ import _paths  # noqa: F401
 import protocol
 from controller import FLIP, FWD, REV, ROT_L, ROT_R, DemoBrain, PushParams, drive_to, wrap
 from scene import Frame, Tracker
+from sensors import Compass, circ_mean
 
 PERIOD = 0.14          # command cadence, same as the trained policy's step
 DESIGN_SPEED_CM_S = 20.0   # the speeds the controller (and the trained policy's simulator) assume
@@ -32,8 +36,11 @@ DESIGN_TURN_RATE = 3.0
 
 
 class DemoRunner:
-    def __init__(self, link, tracker: Tracker, params: PushParams, period: float = PERIOD) -> None:
+    def __init__(self, link, tracker: Tracker, params: PushParams, period: float = PERIOD,
+                 sensors=None) -> None:
+        """sensors: a sensors.CarSensors (compass + ultrasonic telemetry), or None."""
         self.link, self.tracker, self.params, self.period = link, tracker, params, period
+        self.sensors = sensors
         self.n = link.n_bots
         self.seq = int(time.time()) % protocol.SEQ_MOD
         self.log: list[dict] = []
@@ -322,6 +329,112 @@ class DemoRunner:
             notes.append(f"Mean speed: {self.params.speed:.2f} car lengths/s")
         return notes
 
+    # -- compass calibration ---------------------------------------------------
+    NO_READINGS = ("No sensor readings: flash the current firmware. If the car's display shows a game or "
+                   "scrolling text, tilt the car until the screen fills (its own compass calibration).")
+
+    async def _stop_readings(self, cars) -> dict:
+        """Once the cars have stopped: each car's mean magnetic field and, if the
+        camera sees it, its heading."""
+        await asyncio.sleep(0.35)
+        t0 = time.monotonic()
+        frames = await self.frames(0.45)
+        out = {}
+        for i in cars:
+            got = self.sensors.window(i, t0)
+            cam = [f.robots[i].heading + self.params.heading_offset.get(i, 0.0)
+                   for f in frames if i < len(f.robots) and f.robots[i] is not None]
+            out[i] = ([sum(s.mag[a] for s in got) / len(got) for a in range(3)] if got else None,
+                      circ_mean(cam) if len(cam) >= 3 else None)
+        return out
+
+    async def calibrate_compasses(self, cars=None, on_progress: Optional[Callable] = None,
+                                  max_stops: int = 45) -> list[dict]:
+        """Turn the cars anticlockwise in short steps, all at once. At each stop
+        (motors off: running motors shift the field) record every car's magnetic
+        field and, where the camera sees it, its heading. Fits each car's
+        compass from the field readings and sets its zero from the camera
+        (back-to-front marker readings are left out). A car whose steps are too
+        small gets longer pulses, so any SPIN setting works. Stops each car
+        after about 1.25 turns with no direction more than 50 degrees from a
+        reading. on_progress(text) is called after every stop."""
+        S = self.sensors
+        cars = list(range(self.n)) if cars is None else list(cars)
+        rot = FLIP[ROT_L] if self.params.turn_flip else ROT_L       # physically anticlockwise
+        st = {i: {"mags": [], "cams": [], "pulse": self.period, "done": False, "problem": None,
+                  "probe": {}} for i in cars}
+        first = await self._stop_readings(cars)
+        for i in cars:
+            if first[i][0] is None:
+                st[i].update(problem=self.NO_READINGS, done=True)
+            else:
+                st[i]["mags"].append(first[i][0])
+                st[i]["cams"].append(first[i][1])
+        for _ in range(max_stops):
+            active = [i for i in cars if not st[i]["done"]]
+            if not active:
+                break
+            ticks = {i: max(1, round(st[i]["pulse"] / self.period)) for i in active}
+            for k in range(max(ticks.values())):
+                await self.send([rot if i in ticks and k < ticks[i] else 0 for i in range(self.n)])
+                await asyncio.sleep(self.period)
+            await self.send([0] * self.n)
+            got = await self._stop_readings(active)
+            for i in active:
+                s = st[i]
+                mag, cam = got[i]
+                if mag is None:
+                    s.update(problem=self.NO_READINGS, done=True)
+                    continue
+                moved = math.dist(mag, s["mags"][-1])              # uT; ~6 uT = about 15 degrees
+                if moved < 6.0:
+                    if s["pulse"] >= 1.0:
+                        s.update(problem="Not turning, even with 1 s pulses: raise SPIN in the firmware",
+                                 done=True)
+                        continue
+                    s["pulse"] = min(1.0, s["pulse"] * 2)
+                if moved > 25.0:
+                    s["pulse"] = max(self.period, s["pulse"] / 2)
+                if moved >= 2.0:
+                    s["mags"].append(mag)
+                    s["cams"].append(cam)
+                if len(s["mags"]) >= 8:
+                    s["probe"] = Compass().fit_spin(s["mags"])
+                gap, turns = s["probe"].get("max_gap_deg", 360), s["probe"].get("turns", 0)
+                if turns >= 1.25 and (len(s["mags"]) >= 12 and gap <= 50 or len(s["mags"]) >= 20 and gap <= 75):
+                    s["done"] = True
+            if on_progress:
+                on_progress("  \n".join(
+                    f"Car {i}: " + (st[i]["problem"] or ("done" if st[i]["done"] else "turning") +
+                                    f", {len(st[i]['mags'])} readings, about "
+                                    f"{st[i]['probe'].get('turns', 0):.2f} of 1.25 turns") for i in cars))
+        await self.send([0] * self.n)
+        reports = []
+        for i in cars:
+            s = st[i]
+            rep = {"car": i, "stops": len(s["mags"])}
+            if s["problem"]:
+                rep["problem"] = s["problem"]
+            elif not s["done"]:
+                rep["problem"] = "Not all directions were covered; run the calibration again"
+            if "problem" in rep:
+                reports.append(rep)
+                continue
+            fit = S.compass[i].fit_spin(s["mags"], turning_left=True)
+            rep.update(fit)
+            if "problem" not in fit:
+                pairs = [(m, c) for m, c in zip(s["mags"], s["cams"]) if c is not None]
+                if len(pairs) >= 6:
+                    al = S.compass[i].align([m for m, _ in pairs], [c for _, c in pairs], reject_deg=45)
+                    S.set_offset(i, al["offset"])
+                    rep.update(camera_rms_deg=al["rms_deg"], camera_max_deg=al["max_deg"],
+                               camera_pairs=len(pairs), camera_rejected=al["rejected"])
+                else:
+                    rep["note"] = ("The camera saw the car at too few stops; its compass zero is set "
+                                   "from the first straight drives instead")
+            reports.append(rep)
+        return reports
+
     # -- the demo ------------------------------------------------------------
     async def run(self, goal: tuple[float, float], seconds: float = 180.0,
                   on_update: Optional[Callable] = None, update_every: float = 0.5) -> dict:
@@ -331,9 +444,10 @@ class DemoRunner:
         be async and is run in the background so it never delays commands."""
         self._stop_requested = False
         self.log = []
-        brain = DemoBrain(self.n, self.params, goal, insets=self.edge_insets)
+        S = self.sensors
+        brain = self.brain = DemoBrain(self.n, self.params, goal, insets=self.edge_insets, sensors=S)
         t0 = time.monotonic()
-        t_next, last_upd = t0, -math.inf
+        t_next, last_upd, last_keep = t0, -math.inf, t0
         info: dict = {}
         result = {"success": False, "reason": "Time limit reached"}
         try:
@@ -347,7 +461,7 @@ class DemoRunner:
                 frame = self.tracker.latest
                 actions, info = brain.decide(self.tracker, now)
                 await self.send(actions)
-                self.log.append({
+                entry = {
                     "t": round(now - t0, 3),
                     "cars": [None if frame is None or i >= len(frame.robots) or frame.robots[i] is None
                              else (frame.robots[i].x, frame.robots[i].y, frame.robots[i].heading)
@@ -355,7 +469,16 @@ class DemoRunner:
                     "target": None if frame is None else frame.target,
                     "goal": info.get("goal"), "track": list(info.get("track", [])),
                     "actions": list(actions), "modes": list(info.get("modes", [])),
-                    "status": info.get("status", "")})
+                    "status": info.get("status", "")}
+                if S is not None:
+                    hn = [S.heading_now(i, now, brain.ctrl.moving_at(i, now)) for i in range(self.n)]
+                    entry.update(compass=[None if h is None else round(h[0], 3) for h in hn],
+                                 sonar_cm=[S.sonar_gap_cm(i, now) for i in range(self.n)],
+                                 object_track=info.get("object_track"))
+                    if now - last_keep > 2.0:
+                        last_keep = now
+                        await S.keep_alive(self.link, now)
+                self.log.append(entry)
                 if on_update and now - last_upd >= update_every:
                     last_upd = now
                     self._schedule_update(on_update, frame, info)
