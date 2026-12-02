@@ -36,6 +36,8 @@
 <div class="row">
   <label for="n">Bots</label>
   <select id="n"><option>1</option><option>2</option><option>3</option><option>4</option></select>
+  <label for="objs">Objects</label>
+  <select id="objs"><option value="1">1 shared Target</option><option value="n">1 per bot</option></select>
   <label for="tol">Colour tolerance</label>
   <input type="range" id="tol" min="5" max="40" value="15">
 </div>
@@ -154,6 +156,16 @@ function buildPacket(target, poses, w, h) {
   return Uint8Array.from([poses.length, ...q(target),
     ...poses.flatMap(p => q(p?.rear)), ...poses.flatMap(p => q(p?.front))]);
 }
+
+// One object per bot: [0x80 | N, object x,y for each bot, rears, fronts].
+// The top bit of byte 0 tells it from the shared-Target format (byte 0 = N <= 4).
+// 1 + 6N bytes: up to 3 bots in one 20-byte Bluetooth write.
+function buildObjectsPacket(objects, poses, w, h) {
+  const encode = (value, size) => Math.max(0, Math.min(254, Math.round(value / size * 254)));
+  const q = b => b ? [encode(b.x, w), encode(b.y, h)] : [NO_VALUE, NO_VALUE];
+  return Uint8Array.from([0x80 | poses.length, ...objects.flatMap(q),
+    ...poses.flatMap(p => q(p?.rear)), ...poses.flatMap(p => q(p?.front))]);
+}
 /*END_PURE*/
 
 // ---- UI state ---------------------------------------------------------
@@ -162,11 +174,14 @@ const view = $("view"), vctx = view.getContext("2d");
 const small = document.createElement("canvas"); small.width = W; small.height = H;
 const sctx = small.getContext("2d", { willReadFrequently: true });
 const video = document.createElement("video"); video.playsInline = true; video.muted = true;
-let n = 3, tol = 15, sel = 0, cal = {}, lastPx = null;
-try { Object.assign(cal, JSON.parse(localStorage.getItem("arrowCal") || "{}")); n = +localStorage.getItem("n") || n; tol = +localStorage.getItem("tol") || tol; } catch (e) {}
-const roles = () => ["Target", ...Array.from({ length: n }, (_, i) => "Bot " + (i + 1) + " arrow")];
-const keys  = () => ["target", ...Array.from({ length: n }, (_, i) => "arrow" + (i + 1))];
-const save = () => { try { localStorage.setItem("arrowCal", JSON.stringify(cal)); localStorage.setItem("n", n); localStorage.setItem("tol", tol); } catch (e) {} };
+let n = 3, tol = 15, sel = 0, cal = {}, lastPx = null, perBot = false;
+try { Object.assign(cal, JSON.parse(localStorage.getItem("arrowCal") || "{}")); n = +localStorage.getItem("n") || n; tol = +localStorage.getItem("tol") || tol; perBot = localStorage.getItem("objs") === "n"; } catch (e) {}
+const nObj = () => perBot ? n : 1;                 // object roles come first
+const roles = () => [...(perBot ? Array.from({ length: n }, (_, i) => "Object " + (i + 1)) : ["Target"]),
+                     ...Array.from({ length: n }, (_, i) => "Bot " + (i + 1) + " arrow")];
+const keys  = () => [...(perBot ? Array.from({ length: n }, (_, i) => "obj" + (i + 1)) : ["target"]),
+                     ...Array.from({ length: n }, (_, i) => "arrow" + (i + 1))];
+const save = () => { try { localStorage.setItem("arrowCal", JSON.stringify(cal)); localStorage.setItem("n", n); localStorage.setItem("tol", tol); localStorage.setItem("objs", perBot ? "n" : "1"); } catch (e) {} };
 const hsl = c => c ? `hsl(${c.h},${Math.round(c.s * 100)}%,${Math.round(35 + c.v * 20)}%)` : "#555";
 function setStatus(t, cls) { $("status").textContent = t; $("status").className = cls || ""; }
 
@@ -181,8 +196,13 @@ function drawSwatches() {
     box.append(b);
   });
 }
-$("n").value = n; $("tol").value = tol;
+function limitBots() {                       // one object per bot fits up to 3 bots in a packet
+  $("n").options[3].disabled = perBot;
+  if (perBot && n > 3) { n = 3; $("n").value = "3"; }
+}
+$("n").value = n; $("tol").value = tol; $("objs").value = perBot ? "n" : "1"; limitBots();
 $("n").onchange = e => { n = +e.target.value; sel = 0; save(); drawSwatches(); };
+$("objs").onchange = e => { perBot = e.target.value === "n"; limitBots(); sel = 0; save(); drawSwatches(); };
 $("tol").oninput = e => { tol = +e.target.value; save(); };
 
 // Tap the picture to learn the colour of the selected marker (average of a 5x5 patch).
@@ -323,8 +343,9 @@ function tick() {
   const k = keys(), refs = k.map(key => cal[key] || null);
   const t0 = performance.now();
   const blobs = analyze(lastPx, W, H, refs, tol);
-  const target = blobs[0][0];
-  const poses = blobs.slice(1).map(list => list.length ? arrowPose(list[0], W) : null);
+  const objects = blobs.slice(0, nObj()).map(list => list[0] || null);
+  const target = objects[0];
+  const poses = blobs.slice(nObj()).map(list => list.length ? arrowPose(list[0], W) : null);
   perfMs = perfMs * 0.9 + (performance.now() - t0) * 0.1;
   if (++perfN % 12 === 0) {
     $("perf").textContent = `${W}×${H}, ${perfMs.toFixed(0)} ms` + (perfMs > 60 ? " (slow: lower Detail)" : "");
@@ -333,7 +354,7 @@ function tick() {
   vctx.lineWidth = 2;
   vctx.font = "bold 14px system-ui";
   vctx.fillStyle = vctx.strokeStyle = "#fff";
-  if (target) vctx.fillText("T", target.x*sx2, target.y*sy2);
+  objects.forEach((o, i) => { if (o) vctx.fillText(perBot ? "O" + (i + 1) : "T", o.x*sx2, o.y*sy2); });
   poses.forEach((pose, i) => {
     if (!pose) return;
     const x = pose.front.x*sx2, y = pose.front.y*sy2;
@@ -349,7 +370,7 @@ function tick() {
 
   if (chr && !writing) {
     writing = true;
-    const pkt = buildPacket(target, poses, W, H);
+    const pkt = perBot ? buildObjectsPacket(objects, poses, W, H) : buildPacket(target, poses, W, H);
     const w = chr.writeValueWithoutResponse ? chr.writeValueWithoutResponse(pkt) : chr.writeValue(pkt);
     w.catch(() => {}).finally(() => { writing = false; });
   }
