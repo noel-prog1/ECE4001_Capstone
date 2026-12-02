@@ -463,6 +463,63 @@ class Cooperation(unittest.TestCase):
         self.assertEqual(info["lanes"], lanes)                           # no swapping
 
 
+class ObjectPerCar(unittest.TestCase):
+    """Each car pushes its own assigned object to one shared goal."""
+
+    def test_decodes_one_object_per_car_packet(self):
+        raw = bytes([0x82, 25, 25, 255, 255, 0, 0, 127, 0, 254, 254, 127, 254])
+        f = decode_arrow_packet(raw, 1.0)
+        self.assertEqual(f.n, 2)
+        self.assertIsNone(f.target)
+        self.assertEqual(len(f.objects), 2)
+        self.assertIsNone(f.objects[1])                                  # object 2 not seen
+        self.assertAlmostEqual(f.objects[0][0], 25 / 254 * 4 / 3, places=6)
+        self.assertIsNotNone(f.robots[0])
+        self.assertIsNotNone(f.robots[1])
+        self.assertEqual(decode_arrow_packet(NODE_PACKET).objects, None)  # shared format unchanged
+
+    def test_each_car_goes_for_its_own_object(self):
+        c = PushController(2, PushParams())
+        L = 0.07
+        cars = [Pose(0.3, 0.2, 0.0, L), Pose(0.3, 0.8, 0.0, L)]
+        objs = [(0.6, 0.8), (0.6, 0.2)]                                  # swapped: each must cross over
+        _, info = c.step(cars, None, (1.0, 0.5), L, car_objects=objs)
+        for i, o in enumerate(objs):
+            tx, ty = info["targets"][i]
+            self.assertLess(math.hypot(tx - o[0], ty - o[1]), math.hypot(tx - objs[1 - i][0], ty - objs[1 - i][1]))
+
+    def test_objects_get_separate_places_in_the_goal(self):
+        c = PushController(3, PushParams())
+        dests = c._destinations([(0.2, 0.5), (0.8, 0.9), (0.8, 0.1)], (0.6, 0.5), 0.07)
+        gaps = [math.dist(dests[a], dests[b]) for a in range(3) for b in range(a + 1, 3)]
+        self.assertGreater(min(gaps), 0.9 * 1.3 * 0.07)                  # about an object width apart
+        self.assertLess(dests[0][0], 0.6)                                # object from the left stays left
+
+    def test_delivered_car_backs_off_and_others_carry_on(self):
+        c = PushController(2, PushParams())
+        L = 0.07
+        c.spots = [math.pi, 0.0]
+        d0 = c._destinations([(0, 0), (0, 0)], (0.6, 0.5), L)[0]
+        cars = [Pose(d0[0] - 0.08, d0[1], 0.0, L), Pose(0.1, 0.1, 0.0, L)]
+        a, info = c.step(cars, None, (0.6, 0.5), L, car_objects=[d0, (0.3, 0.3)])
+        self.assertEqual(info["modes"][0], "done")
+        self.assertEqual(a[0], REV)                                      # back off its delivered object
+        self.assertNotEqual(info["modes"][1], "done")
+        self.assertFalse(info["done"])
+
+    def test_delivers_one_object_per_car(self):
+        for n in (1, 2, 3):
+            for seed in range(4):
+                core = SimCore(n, seed=seed, arrow_len=0.09, car_radius=0.05, obj_radius=0.06,
+                               objects_per_car=True)
+                goal = core.random_goal(random.Random(seed))
+                res = simulate(core, PushParams.from_cm(9.0, 10.0, 9.0, 12, 12), goal, seconds=150)
+                self.assertTrue(res["success"], f"{n} cars, seed {seed}: {res['info'].get('status')}")
+                g = core.to_world(*goal)
+                for o in core.objs:                                      # every object near the goal
+                    self.assertLess(math.dist(o, g), 0.25)
+
+
 class SensorFusion(unittest.TestCase):
     """The cars' compass and ultrasonic sensor backing up the camera."""
 

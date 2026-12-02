@@ -4,8 +4,8 @@ const vm = require("node:vm");
 
 const html = fs.readFileSync(__dirname + "/index.html", "utf8");
 const pure = html.split("/*PURE*/")[1].split("/*END_PURE*/")[0];
-const { analyze, arrowPose, buildPacket } = vm.runInNewContext(
-  pure + "\n({ analyze, arrowPose, buildPacket })", { MIN_BLOB: 4, NO_VALUE: 255 }
+const { analyze, arrowPose, buildPacket, buildObjectsPacket } = vm.runInNewContext(
+  pure + "\n({ analyze, arrowPose, buildPacket, buildObjectsPacket })", { MIN_BLOB: 4, NO_VALUE: 255 }
 );
 
 const w = 320, h = 240;
@@ -45,4 +45,16 @@ for (let degrees = 0; degrees < 360; degrees += 15) {
     console.log(JSON.stringify(Array.from(missing)));
   }
 }
-if (!process.argv.includes("--packet")) console.log("PASS: three robot IDs, 24 rotations, center, heading and missing data.");
+// one object per bot: [0x80 | N, objects, rears, fronts], 1 + 6N bytes
+{
+  const objs = [{x: 32, y: 24}, null, {x: 160, y: 120}];
+  const poses = [{rear: {x: 0, y: 0}, front: {x: 320, y: 240}}, null,
+                 {rear: {x: 160, y: 0}, front: {x: 160, y: 240}}];
+  const pk = buildObjectsPacket(objs, poses, 320, 240);
+  assert.equal(pk.length, 19);
+  assert.equal(pk[0], 0x80 | 3);
+  assert.deepEqual(Array.from(pk.slice(1, 7)), [25, 25, 255, 255, 127, 127]);
+  assert.deepEqual(Array.from(pk.slice(7, 13)), [0, 0, 255, 255, 127, 0]);
+  assert.deepEqual(Array.from(pk.slice(13, 19)), [254, 254, 255, 255, 127, 254]);
+}
+if (!process.argv.includes("--packet")) console.log("PASS: three robot IDs, 24 rotations, center, heading and missing data; one-object-per-bot packet.");

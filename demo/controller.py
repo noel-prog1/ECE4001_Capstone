@@ -117,6 +117,7 @@ class PushController:
     def reset(self) -> None:
         self.mode = ["approach"] * self.n
         self.slots: dict[int, float] = {}
+        self.spots: Optional[list] = None            # per-car mode: each object's place in the goal (angles)
         self._pred: list[Optional[Pose]] = [None] * self.n
         self._hist = [deque(maxlen=24) for _ in range(self.n)]   # (t_effective, logical action)
 
@@ -187,21 +188,24 @@ class PushController:
     def step(self, robots: Sequence[Optional[Pose]], obj: Optional[Point], goal: Point,
              unit: Optional[float], now: Optional[float] = None, obs_t=None,
              override: Optional[dict] = None, heading_fix: Optional[dict] = None,
-             obstacles: Optional[dict] = None) -> tuple[list[Optional[int]], dict]:
+             obstacles: Optional[dict] = None,
+             car_objects: Optional[list] = None) -> tuple[list[Optional[int]], dict]:
         """robots[i] = Pose or None (not seen); obj = object centre; unit = 1 CL
         in floor units. obs_t = when each pose was observed (one time for all,
         or a list per car); with `now` each car's pose is predicted forward to
         when the new command takes effect. override = {car: logical action}
         replaces the plan for those cars (used for recovery). heading_fix =
         {car: (heading, time measured)} from another source (the compass), used
-        instead of the camera's heading for those cars. obstacles = {car: Pose}:
+        instead of the camera's heading for those cars. car_objects = [object
+        centre or None per car]: each car pushes its own object to the shared
+        goal (obj is then ignored). obstacles = {car: Pose}:
         best guesses for cars the camera cannot see, kept clear of (and their own
         moves checked). Every move, planned or overridden, is checked so that no
         car drives into another (_separate).
         Returns (actions, info); action None = stop ('x')."""
         if obs_t is not None and not isinstance(obs_t, (list, tuple)):
             obs_t = [obs_t] * self.n
-        actions, info = self._step(robots, obj, goal, unit, now, obs_t, heading_fix or {})
+        actions, info = self._step(robots, obj, goal, unit, now, obs_t, heading_fix or {}, car_objects)
         logical = [info["logical"][i] if actions[i] is not None else None for i in range(self.n)]
         for i, a in (override or {}).items():
             logical[i] = a
@@ -216,30 +220,21 @@ class PushController:
                                       info["logical"][i] if actions[i] is not None else STOP))
         return actions, info
 
-    def _step(self, robots, obj, goal, unit, now, obs_t, heading_fix):
+    def _step(self, robots, obj, goal, unit, now, obs_t, heading_fix, car_objects=None):
         p, n = self.p, self.n
         robots = list(robots[:n]) + [None] * (n - len(robots))
         actions: list[Optional[int]] = [None] * n
         info = {"modes": list(self.mode), "targets": [None] * n, "done": False,
                 "status": "", "lanes": dict(self.slots), "logical": [STOP] * n}
-        if obj is None:
-            info["status"] = "Object not detected"
+        per_car = car_objects is not None
+        objs = (list(car_objects) + [None] * n)[:n] if per_car else [obj] * n   # what each car pushes
+        if all(o is None for o in objs):
+            info["status"] = "Objects not detected" if per_car else "Object not detected"
             return actions, info
         if not unit:
             info["status"] = "No car detected"
             return actions, info
         L = unit
-        ox, oy = obj
-        gx, gy = goal
-        dist = math.hypot(gx - ox, gy - oy)
-        info["object_to_goal_cl"] = dist / L
-        if dist < p.goal_tol * L:
-            info["done"] = True
-            info["status"] = "Object at goal"
-            return [STOP if r is not None else None for r in robots], info
-        dx, dy = (gx - ox) / dist, (gy - oy) / dist          # push direction
-        px, py = -dy, dx                                     # its left-hand normal
-        goal_dir = math.atan2(dy, dx)
 
         # every car's pose predicted to when the new command takes effect
         self._pred = [None] * n
@@ -256,22 +251,38 @@ class PushController:
             else:
                 self._pred[i] = Pose(r.x, r.y, hd, r.length)
 
-        # Lanes side by side behind the object, one per car. A car keeps its lane
-        # for the whole run, also while it is out of sight, so cars never swap
-        # sides; lanes are re-ordered only when a new car first appears.
+        # where each object should end up, and whether it is there
+        dests = self._destinations(objs, goal, L) if per_car else [goal] * n
+        dist = [None if o is None else math.hypot(d[0] - o[0], d[1] - o[1]) for o, d in zip(objs, dests)]
+        at_goal = [d is not None and d < p.goal_tol * L for d in dist]
+        info["object_to_goal_cl"] = [None if d is None else round(d / L, 2) for d in dist] if per_car \
+            else dist[0] / L
+        if (at_goal[0] if not per_car else all(at_goal)):
+            info["done"] = True
+            info["status"] = "Objects at goal" if per_car else "Object at goal"
+            return [STOP if r is not None else None for r in robots], info
+
+        # Shared object: lanes side by side behind it, one per car. A car keeps
+        # its lane for the whole run, also while it is out of sight, so cars
+        # never swap sides; lanes are re-ordered only when a new car appears.
         gap = p.min_gap * max(p.car_length, p.car_width)
         spacing = max(p.car_width * 1.15, gap * 1.05)
-        new = [i for i in range(n) if self._pred[i] is not None and i not in self.slots]
-        if new:
-            lat = lambda i: ((self._pred[i].x - ox) * px + (self._pred[i].y - oy) * py
-                             if self._pred[i] is not None else self.slots[i] * L)
-            order = sorted(list(self.slots) + new, key=lat)
-            self.slots = {i: (j - (len(order) - 1) / 2) * spacing for j, i in enumerate(order)}
+        if not per_car:
+            ox, oy = obj
+            d0 = max(dist[0], 1e-9)
+            px, py = -(goal[1] - oy) / d0, (goal[0] - ox) / d0
+            new = [i for i in range(n) if self._pred[i] is not None and i not in self.slots]
+            if new:
+                lat = lambda i: ((self._pred[i].x - ox) * px + (self._pred[i].y - oy) * py
+                                 if self._pred[i] is not None else self.slots[i] * L)
+                order = sorted(list(self.slots) + new, key=lat)
+                self.slots = {i: (j - (len(order) - 1) / 2) * spacing for j, i in enumerate(order)}
         info["lanes"] = dict(self.slots)
 
         push_back = p.object_depth / 2 + p.car_length / 2 + 0.05   # object centre -> pushing car centre
         obj_r = 0.5 * math.hypot(p.object_depth, p.object_width)
         clear = (obj_r + p.car_length / 2 + p.avoid) * L
+        all_objects = [o for o in dict.fromkeys(o for o in objs if o is not None)]
 
         for i in range(n):
             r = self._pred[i]
@@ -279,13 +290,30 @@ class PushController:
                 self.mode[i] = "approach"                    # unseen: stop, start over when seen
                 continue
             hd = r.heading
-            off = self.slots.get(i, 0.0) * L
+            o = objs[i]
+            if o is None:                                    # its object is not seen: wait
+                info["logical"][i] = actions[i] = STOP
+                continue
+            ox, oy = o
+            if per_car and at_goal[i]:                       # delivered: back off it, then wait
+                touching = math.hypot(r.x - ox, r.y - oy) < (push_back + 0.4) * L
+                a = REV if touching else STOP
+                info["logical"][i] = actions[i] = a
+                self.mode[i] = "done"
+                info["targets"][i] = None
+                continue
+            gx, gy = dests[i]
+            dd = max(dist[i], 1e-9)
+            dx, dy = (gx - ox) / dd, (gy - oy) / dd          # push direction
+            px, py = -dy, dx                                 # its left-hand normal
+            goal_dir = math.atan2(dy, dx)
+            off = 0.0 if per_car else self.slots.get(i, 0.0) * L
             cx, cy = ox - dx * push_back * L + px * off, oy - dy * push_back * L + py * off
             sx, sy = self._staging(cx, cy, dx, dy, L, info)
             d_contact = math.hypot(r.x - cx, r.y - cy)
             d_stage = math.hypot(r.x - sx, r.y - sy)
 
-            mode = self.mode[i]
+            mode = self.mode[i] if self.mode[i] != "done" else "approach"
             if mode == "push" and (d_contact > p.lost_contact * L or
                                    abs(wrap(math.atan2(oy - r.y, ox - r.x) - hd)) >
                                    math.radians(p.push_abort_deg)):
@@ -299,7 +327,7 @@ class PushController:
                     mode = "push"
 
             if mode == "approach":
-                tx, ty = self._waypoint(r, (sx, sy), (ox, oy), clear, L)
+                tx, ty = self._waypoint_any(r, (sx, sy), o, all_objects, clear, L)
                 tx, ty = self.clamp(tx, ty, L)
                 a = drive_to(r.x, r.y, hd, tx, ty, p.rotate_deg, p.arc_deg)
             elif mode == "align":
@@ -314,8 +342,44 @@ class PushController:
             self.mode[i] = mode
             info["targets"][i] = (tx, ty)
         info["modes"] = list(self.mode)
-        info["status"] = f"Object {dist / L:.1f} car lengths from goal"
+        if per_car:
+            info["status"] = "Objects " + ", ".join(
+                "-" if d is None else ("at goal" if g else f"{d / L:.1f}") for d, g in zip(dist, at_goal)) \
+                + " car lengths from goal"
+        else:
+            info["status"] = f"Object {dist[0] / L:.1f} car lengths from goal"
         return actions, info
+
+    def _destinations(self, objs, goal, L: float) -> list:
+        """Per-car mode: each object's place in the goal. With several objects
+        they are spread evenly round a small circle (centres about 1.1 object
+        widths apart), keeping the order in which they lie round the goal when
+        first all seen, so each arrives from its own side."""
+        m = len(objs)
+        if m <= 1:
+            return [goal] * m
+        if self.spots is None:
+            if any(o is None for o in objs):
+                return [goal] * m
+            ang = [math.atan2(o[1] - goal[1], o[0] - goal[0]) for o in objs]
+            order = sorted(range(m), key=lambda k: ang[k])
+            step = 2 * math.pi / m
+            rot = math.atan2(sum(math.sin(ang[k] - j * step) for j, k in enumerate(order)),
+                             sum(math.cos(ang[k] - j * step) for j, k in enumerate(order)))
+            self.spots = [0.0] * m
+            for j, k in enumerate(order):
+                self.spots[k] = rot + j * step
+        rad = 0.55 * self.p.object_width * L / math.sin(math.pi / m)   # neighbours 1.1 widths apart
+        return [(goal[0] + rad * math.cos(a), goal[1] + rad * math.sin(a)) for a in self.spots]
+
+    def _waypoint_any(self, r: Pose, stage: Point, own: Point, objects, clear: float, L: float) -> Point:
+        """Like _waypoint, but goes round whichever object (its own or another
+        car's) is nearest in the way."""
+        blocking = [o for o in objects if self._waypoint(r, stage, o, clear, L) != stage]
+        if not blocking:
+            return stage
+        o = min(blocking, key=lambda q: math.hypot(r.x - q[0], r.y - q[1]))
+        return self._waypoint(r, stage, o, clear, L)
 
     def _staging(self, cx: float, cy: float, dx: float, dy: float, L: float, info: dict) -> Point:
         """Staging point on the push line behind the pushing position (cx, cy):
@@ -435,7 +499,8 @@ class DemoBrain:
 
     def __init__(self, n_cars: int, params: PushParams, goal_img: Point,
                  max_age: float = 0.4, done_hold: float = 1.0,
-                 insets: Optional[list] = None, sensors=None) -> None:
+                 insets: Optional[list] = None, sensors=None,
+                 assign: Optional[list] = None) -> None:
         self.n = n_cars
         self.goal_img = goal_img
         self.max_age = max_age
@@ -452,7 +517,8 @@ class DemoBrain:
         self._return_t0: list = [None] * n_cars      # when it started driving back by compass
         self._trail = [deque(maxlen=30) for _ in range(n_cars)]   # (time taken, x, y) of sightings
         self._motion_t = [-math.inf] * n_cars
-        self._last_obj = None
+        self.assign = assign                         # per-car objects: car i pushes object assign[i]
+        self._last_objs: dict = {}                   # object k -> (centre, time last seen or measured)
         self._done_since: Optional[float] = None
         self.stats = {"flips_fixed": [0] * n_cars, "compass_coast": [0] * n_cars,
                       "compass_return": [0] * n_cars, "sonar_object": 0}
@@ -632,7 +698,12 @@ class DemoBrain:
             home = self.ctrl._waypoint(here, home, obj, clear, unit)
         return drive_to(x, y, h, home[0], home[1], p.rotate_deg, p.arc_deg)
 
-    def _sonar_object(self, robots, obs_t, fix, obj: Point, now: float, unit) -> Optional[Point]:
+    @property
+    def _last_obj(self):
+        """The (first) object's last position and time."""
+        return self._last_objs.get(0)
+
+    def _sonar_object(self, robots, obs_t, fix, obj: Point, now: float, unit, cars=None) -> Optional[Point]:
         """Object position from the ultrasonic readings of cars facing it, when
         a reading agrees with where the object should be."""
         p, S = self.ctrl.p, self.sensors
@@ -642,7 +713,7 @@ class DemoBrain:
         t_read = now - 0.15                                  # the median lags the latest reading
         ests = []
         for i, r in enumerate(robots):
-            if r is None or obs_t[i] is None:
+            if r is None or obs_t[i] is None or (cars is not None and i not in cars):
                 continue
             gap = S.sonar_gap_cm(i, now)
             if gap is None:
@@ -679,14 +750,23 @@ class DemoBrain:
         bounds = ViewBounds(tracker.rect, p.edge_margin * (img_unit or 0.07), self.insets)
         self.ctrl.bounds = bounds
         S = self.sensors
-        obj = frame.target
-        obj_track = "camera"
-        if obj is not None:
-            self._last_obj = (obj, frame.t)
-        elif self._last_obj is not None and frame.t - self._last_obj[1] <= p.object_hold:
-            obj, obj_track = self._last_obj[0], "held"
-        else:
-            obj_track = "-"
+        per_car = frame.objects is not None                 # one object per car
+        seen = list(frame.objects) if per_car else [frame.target]
+        objs, obj_track = [], []                            # every object's best position
+        for k, o in enumerate(seen):
+            last = self._last_objs.get(k)
+            if o is not None:
+                self._last_objs[k] = (o, frame.t)
+                objs.append(o)
+                obj_track.append("camera")
+            elif last is not None and frame.t - last[1] <= p.object_hold:
+                objs.append(last[0])
+                obj_track.append("held")
+            else:
+                objs.append(None)
+                obj_track.append("-")
+        assign = (self.assign or list(range(self.n))) if per_car else [0] * self.n
+        own = lambda i: objs[assign[i]] if assign[i] < len(objs) else None   # car i's object
         robots, obs_t, track, override, fix = [], [], [], {}, {}
         for i in range(self.n):
             r = frame.robots[i] if i < len(frame.robots) else None
@@ -729,7 +809,7 @@ class DemoBrain:
                     self._learn_edge(i, pose, bounds, img_unit)
             elif self._dr[i] is not None:
                 self._advance_dr(i, now, unit)
-            a, how = self._lost_action(i, now, unit, tracker, obj)
+            a, how = self._lost_action(i, now, unit, tracker, own(i))
             if a is not None and now - self._lost_at[i] < p.recover:
                 override[i] = a
                 track.append(how)
@@ -737,11 +817,14 @@ class DemoBrain:
                     self.stats["compass_return"][i] += 1
             else:
                 track.append("lost")
-        if S is not None and obj_track == "held":
-            est = self._sonar_object(robots, obs_t, fix, obj, now, unit)
+        for k in range(len(objs)):                           # hidden objects: ultrasonic
+            if S is None or obj_track[k] != "held":
+                continue
+            est = self._sonar_object(robots, obs_t, fix, objs[k], now, unit,
+                                     cars=[i for i in range(self.n) if assign[i] == k])
             if est is not None:
-                obj, obj_track = est, "ultrasonic"
-                self._last_obj = (est, frame.t)
+                objs[k], obj_track[k] = est, "ultrasonic"
+                self._last_objs[k] = (est, frame.t)
                 self.stats["sonar_object"] += 1
         goal = tracker.to_floor(self.goal_img)
         obstacles = {}                                       # best guesses for cars out of sight
@@ -755,10 +838,13 @@ class DemoBrain:
                 obstacles[i] = Pose(self._dr[i][0], self._dr[i][1], hn[0] if hn else h, pose.length)
             else:
                 obstacles[i] = Pose(pose.x, pose.y, h, pose.length)
-        actions, info = self.ctrl.step(robots, obj, goal, unit, now=now, obs_t=obs_t,
-                                       override=override, heading_fix=fix, obstacles=obstacles)
+        actions, info = self.ctrl.step(robots, objs[0], goal, unit, now=now, obs_t=obs_t,
+                                       override=override, heading_fix=fix, obstacles=obstacles,
+                                       car_objects=[own(i) for i in range(self.n)] if per_car else None)
         info["track"] = track
-        info["object_track"] = obj_track
+        info["object_track"] = obj_track if per_car else obj_track[0]
+        info["objects"] = objs if per_car else None
+        info["assign"] = assign if per_car else None
         info["goal"] = goal
         if self.learned:
             info["learned"] = list(self.learned)

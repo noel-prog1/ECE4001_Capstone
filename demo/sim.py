@@ -57,7 +57,7 @@ class SimCore:
                  mag_noise: float = 0.8, mag_motor: tuple = (3.0, 1.5, -2.0),
                  sonar_noise: float = 0.5, sonar_cone_deg: float = 15.0,
                  sonar_wild: float = 0.0, flip_frames: int = 1,
-                 mag_jump: tuple = (0.0, 0.0)) -> None:
+                 mag_jump: tuple = (0.0, 0.0), objects_per_car: bool = False) -> None:
         self.n = n_cars
         self.rng = random.Random(seed)
         self.arrow_len, self.car_r, self.obj_r = arrow_len, car_radius, obj_radius
@@ -97,7 +97,14 @@ class SimCore:
         self.H_wi = np.linalg.inv(self.H_iw)
 
         rnd = self.rng.uniform
-        self.obj = list(obj) if obj else list(self.to_world(rnd(0.28, ASPECT - 0.28), rnd(0.25, 0.75)))
+        self.per_car = objects_per_car               # one object per car, page "Objects: 1 per bot"
+        self.objs = [list(obj) if obj else list(self.to_world(rnd(0.28, ASPECT - 0.28), rnd(0.25, 0.75)))]
+        while self.per_car and len(self.objs) < n_cars:
+            for _ in range(500):
+                o = list(self.to_world(rnd(0.28, ASPECT - 0.28), rnd(0.25, 0.75)))
+                if all(math.dist(o, q) > 2 * self.obj_r + 0.12 for q in self.objs):
+                    break
+            self.objs.append(o)
         self.cars = []                               # [x, y, heading]
         for k in range(n_cars):
             if cars:
@@ -105,11 +112,20 @@ class SimCore:
                 continue
             for _ in range(500):                     # where a person would put it: visible
                 c = [*self.to_world(rnd(0.12, ASPECT - 0.12), rnd(0.12, 0.88)), rnd(-math.pi, math.pi)]
-                if (math.dist(c[:2], self.obj) > self.obj_r + self.car_r + 0.05 and
+                if (all(math.dist(c[:2], o) > self.obj_r + self.car_r + 0.05 for o in self.objs) and
                         all(math.dist(c[:2], o[:2]) > 2.5 * self.car_r for o in self.cars) and
                         self._clearly_visible(*c)):
                     break
             self.cars.append(c)
+
+    @property
+    def obj(self) -> list:
+        """The (first) object; in per-car mode see self.objs."""
+        return self.objs[0]
+
+    @obj.setter
+    def obj(self, value) -> None:
+        self.objs[0] = list(value)
 
     # -- geometry ------------------------------------------------------------
     def to_view(self, x: float, y: float) -> tuple[float, float]:
@@ -134,7 +150,7 @@ class SimCore:
         """A goal (image coordinates) well inside the picture, away from the object."""
         for _ in range(500):
             g = (rng.uniform(0.25, ASPECT - 0.25), rng.uniform(0.25, 0.75))
-            if math.dist(self.to_world(*g), self.obj) > min_dist:
+            if all(math.dist(self.to_world(*g), o) > min_dist for o in self.objs):
                 return g
         return g
 
@@ -158,13 +174,25 @@ class SimCore:
                     self._mag_extra[k] = tuple(self.srng.gauss(0, self.mag_jump[1]) for _ in range(3))
                 self._was_moving[k] = moving
         for _ in range(2):                           # resolve contacts
-            for c in self.cars:                      # car pushes object
-                dx, dy = self.obj[0] - c[0], self.obj[1] - c[1]
-                d = math.hypot(dx, dy)
-                over = self.car_r + self.obj_r - d
-                if over > 0 and d > 1e-9:
-                    self.obj[0] += over * dx / d
-                    self.obj[1] += over * dy / d
+            for c in self.cars:                      # car pushes objects
+                for o in self.objs:
+                    dx, dy = o[0] - c[0], o[1] - c[1]
+                    d = math.hypot(dx, dy)
+                    over = self.car_r + self.obj_r - d
+                    if over > 0 and d > 1e-9:
+                        o[0] += over * dx / d
+                        o[1] += over * dy / d
+            for a in range(len(self.objs)):          # objects push each other
+                for b in range(a + 1, len(self.objs)):
+                    oa, ob = self.objs[a], self.objs[b]
+                    dx, dy = ob[0] - oa[0], ob[1] - oa[1]
+                    d = math.hypot(dx, dy)
+                    over = 2 * self.obj_r - d
+                    if over > 0 and d > 1e-9:
+                        oa[0] -= over / 2 * dx / d
+                        oa[1] -= over / 2 * dy / d
+                        ob[0] += over / 2 * dx / d
+                        ob[1] += over / 2 * dy / d
             for i in range(self.n):                  # cars don't overlap
                 for j in range(i + 1, self.n):
                     a, b = self.cars[i], self.cars[j]
@@ -195,23 +223,26 @@ class SimCore:
         if not self.occlusion:
             return False
         gx, gy = self.cam_ground
-        ox, oy = self.obj
-        dist = math.hypot(ox - gx, oy - gy) or 1e-9
-        rx, ry = (ox - gx) / dist, (oy - gy) / dist
-        along = (x - ox) * rx + (y - oy) * ry
-        lateral = abs(-(x - ox) * ry + (y - oy) * rx)
-        shadow = max(0.0, self.obj_height - 0.04) * dist / (self.cam_height - self.obj_height)
-        return 0 < along < shadow + self.obj_r and lateral < self.obj_r + 0.02
+        for ox, oy in self.objs:
+            dist = math.hypot(ox - gx, oy - gy) or 1e-9
+            rx, ry = (ox - gx) / dist, (oy - gy) / dist
+            along = (x - ox) * rx + (y - oy) * ry
+            lateral = abs(-(x - ox) * ry + (y - oy) * rx)
+            shadow = max(0.0, self.obj_height - 0.04) * dist / (self.cam_height - self.obj_height)
+            if 0 < along < shadow + self.obj_r and lateral < self.obj_r + 0.02:
+                return True
+        return False
 
     def packet(self, n_page: Optional[int] = None) -> bytes:
         """What the arrow page would send right now."""
         n_page = n_page or self.n
         g = self.rng.gauss
         nv = [255, 255]
-        out_t = nv
-        ou, ov = self.to_view(self.obj[0] + g(0, self.pos_noise), self.obj[1] + g(0, self.pos_noise))
-        if self._in_image(ou, ov) and self._detected(*self.obj):
-            out_t = list(view_to_byte(ou, ov))
+        out_objs = []
+        for o in self.objs:
+            ou, ov = self.to_view(o[0] + g(0, self.pos_noise), o[1] + g(0, self.pos_noise))
+            out_objs += list(view_to_byte(ou, ov)) if self._in_image(ou, ov) and self._detected(*o) else nv
+        out_t = out_objs[:2]
         rears, fronts = [], []
         for k in range(n_page):
             if k >= self.n:
@@ -242,6 +273,8 @@ class SimCore:
                 continue
             rears += view_to_byte(*r_img)
             fronts += view_to_byte(*f_img)
+        if self.per_car:
+            return bytes([0x80 | n_page, *(out_objs + nv * n_page)[:2 * n_page], *rears, *fronts])
         return bytes([n_page, *out_t, *rears, *fronts])
 
     # -- the cars' own sensors ------------------------------------------------
@@ -260,12 +293,13 @@ class SimCore:
         return out[0], out[1], out[2]
 
     def sonar_cm(self, i: int) -> int:
-        """Ultrasonic distance ahead of car i to the object, 0 = no echo."""
+        """Ultrasonic distance ahead of car i to the nearest object, 0 = no echo."""
         x, y, h = self.cars[i]
         fx, fy = x + self.car_r * math.cos(h), y + self.car_r * math.sin(h)
-        vx, vy = self.obj[0] - fx, self.obj[1] - fy
-        d = math.hypot(vx, vy) - self.obj_r
-        if abs(math.remainder(math.atan2(vy, vx) - h, 2 * math.pi)) > self.sonar_cone or not 0.02 <= d <= 3.0:
+        ds = [math.hypot(o[0] - fx, o[1] - fy) - self.obj_r for o in self.objs
+              if abs(math.remainder(math.atan2(o[1] - fy, o[0] - fx) - h, 2 * math.pi)) <= self.sonar_cone]
+        d = min(ds) if ds else -1.0
+        if not 0.02 <= d <= 3.0:
             return 0
         if self.sonar_wild and self.srng.random() < self.sonar_wild:
             return self.srng.randint(5, 200)
@@ -406,7 +440,8 @@ def simulate(core: SimCore, params: PushParams, goal: tuple[float, float], secon
             seq += 1
             cmds.append((t + cmd_latency, protocol.encode_actions(seq, actions)))
             log.append({"t": round(t, 3), "cars": [tuple(c) for c in core.cars],
-                        "obj": tuple(core.obj), "actions": actions, "modes": info.get("modes"),
+                        "obj": tuple(core.obj), "objs": [tuple(o) for o in core.objs],
+                        "actions": actions, "modes": info.get("modes"),
                         "track": info.get("track")})
             if info.get("finished"):
                 return {"success": True, "time": t, "log": log, "info": info, "stats": brain.stats}

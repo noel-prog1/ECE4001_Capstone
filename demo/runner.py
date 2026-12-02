@@ -41,6 +41,7 @@ class DemoRunner:
         """sensors: a sensors.CarSensors (compass + ultrasonic telemetry), or None."""
         self.link, self.tracker, self.params, self.period = link, tracker, params, period
         self.sensors = sensors
+        self.assign: Optional[list] = None      # one object per car: car i pushes object assign[i]
         self.n = link.n_bots
         self.seq = int(time.time()) % protocol.SEQ_MOD
         self.log: list[dict] = []
@@ -104,13 +105,23 @@ class DemoRunner:
                            math.atan2(sum(math.sin(p.heading) for p in poses),
                                       sum(math.cos(p.heading) for p in poses)))
         mean = lambda pts: (sum(t[0] for t in pts) / len(pts), sum(t[1] for t in pts) / len(pts)) if pts else None
+        m = max((len(f.objects) for f in frames if f.objects is not None), default=0)
+        img_objects = [mean([f.img_objects[k] for f in frames
+                             if f.img_objects is not None and k < len(f.img_objects) and f.img_objects[k] is not None])
+                       for k in range(m)]
         return {"cars": cars, "frames": len(frames),
                 "target": mean([f.target for f in frames if f.target is not None]),
-                "img_target": mean([f.img_target for f in frames if f.img_target is not None])}
+                "img_target": mean([f.img_target for f in frames if f.img_target is not None]),
+                "img_objects": img_objects}
 
     async def teach_goal(self, seconds: float = 1.5) -> Optional[tuple[float, float]]:
-        """Average position of the Target marker = the destination (IMAGE coordinates)."""
-        return (await self.snapshot(seconds))["img_target"]
+        """Average position of the Target marker = the destination (IMAGE
+        coordinates). With one object per car: of Object 1 (or the first object
+        seen)."""
+        snap = await self.snapshot(seconds)
+        if snap["img_target"] is not None:
+            return snap["img_target"]
+        return next((o for o in snap["img_objects"] if o is not None), None)
 
     # -- camera calibration --------------------------------------------------
     CAL_POINTS = [(0.42, 0.28), (0.92, 0.28), (0.92, 0.62), (0.42, 0.62), (0.67, 0.45)]
@@ -445,7 +456,8 @@ class DemoRunner:
         self._stop_requested = False
         self.log = []
         S = self.sensors
-        brain = self.brain = DemoBrain(self.n, self.params, goal, insets=self.edge_insets, sensors=S)
+        brain = self.brain = DemoBrain(self.n, self.params, goal, insets=self.edge_insets, sensors=S,
+                                       assign=self.assign)
         t0 = time.monotonic()
         t_next, last_upd, last_keep = t0, -math.inf, t0
         info: dict = {}
@@ -467,6 +479,7 @@ class DemoRunner:
                              else (frame.robots[i].x, frame.robots[i].y, frame.robots[i].heading)
                              for i in range(self.n)],
                     "target": None if frame is None else frame.target,
+                    "objects": None if frame is None or frame.objects is None else list(frame.objects),
                     "goal": info.get("goal"), "track": list(info.get("track", [])),
                     "actions": list(actions), "modes": list(info.get("modes", [])),
                     "status": info.get("status", "")}
@@ -483,7 +496,8 @@ class DemoRunner:
                     last_upd = now
                     self._schedule_update(on_update, frame, info)
                 if info.get("finished"):
-                    result = {"success": True, "reason": "Object held at goal"}
+                    result = {"success": True,
+                              "reason": "Objects held at goal" if info.get("objects") else "Object held at goal"}
                     break
                 t_next += self.period
                 await asyncio.sleep(max(0.0, t_next - time.monotonic()))

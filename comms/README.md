@@ -61,13 +61,13 @@ python link_test.py --link ble --names guvop --phone      # ping while the phone
 
 Only one program can host the phone link at a time, so close the demo notebook or `phone_test.py` first. A car that isn't found during the startup scan isn't retried; switch every car on before starting.
 
-## Open item for the vision group
+## Phone packets
 
-The trained policy (`reference/Cutebot_Project.zip`) needs three object centres. The phone packet has one Target. Proposed v2, still one 19-byte BLE write:
+The arrow page (`../arrow/`) sends one of two formats, 0–254 across/down the picture, 255 = not seen:
 
 ```
-byte 0       0x80 | frame_seq (0..127)   ≥ 0x80, so the hub can tell it from v1 (byte 0 = N ≤ 4)
-bytes 1-6    rear  x,y for bots 0,1,2
-bytes 7-12   front x,y for bots 0,1,2
-bytes 13-18  object x,y for objects 0,1,2    (255 = not seen, as now)
+one shared object:   [N, target x,y, rear x,y * N, front x,y * N]                 N <= 4
+one object per car:  [0x80 | N, object x,y * N, rear x,y * N, front x,y * N]      N <= 3, 1 + 6N bytes
 ```
+
+The second is what the trained policy (`reference/Cutebot_Project.zip`) needs: one assigned object per car, all pushed to one goal. `demo/scene.decode_arrow_packet` decodes both; `laptop_hub.parse_scene` only understands the first (the raw bytes are passed on either way).

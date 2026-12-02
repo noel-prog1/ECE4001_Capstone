@@ -83,7 +83,17 @@ def draw_frame(ax, frame: Optional[Frame], colours: Sequence[str], unit: Optiona
     lost = [f"{i}: {t}" for i, t in enumerate(track) if t in ("coasting", "searching", "lost")]
     if lost:
         ax.text(0.01, 0.01, "  ".join(lost), transform=ax.transAxes, fontsize=8, color="#c92a2a")
-    if frame.target is not None:
+    if frame.objects is not None:                    # one object per car, in its car's colour
+        assign = info.get("assign") or list(range(n_cars))
+        for k, o in enumerate(frame.objects):
+            if o is None:
+                continue
+            cars = [i for i, a in enumerate(assign) if a == k]
+            col = colours[cars[0] % len(colours)] if cars else "#7048e8"
+            ax.add_patch(Circle(o, L * 0.55, color=col, alpha=0.45, ec=col, lw=2))
+            ax.annotate(f"object {k + 1}" + (f" (car {cars[0]})" if cars else ""), o, xytext=(8, 6),
+                        textcoords="offset points", fontsize=8, color=col)
+    elif frame.target is not None:
         ax.add_patch(Circle(frame.target, L * 0.55, color="#7048e8", alpha=0.85))
         ax.annotate("object", frame.target, xytext=(8, 6), textcoords="offset points",
                     fontsize=9, color="#7048e8")
@@ -111,10 +121,18 @@ def run_png(log: list[dict], colours, unit, n_cars, goal=None, goal_tol_cl=0.7, 
             ax.plot([p[0] for p in pts], [p[1] for p in pts], lw=1.5, color=colours[i % len(colours)],
                     label=f"car {i}")
             ax.plot(pts[0][0], pts[0][1], marker="o", ms=5, color=colours[i % len(colours)])
-    obj = [row["target"] for row in log if row["target"] is not None]
-    if obj:
-        ax.plot([p[0] for p in obj], [p[1] for p in obj], lw=2.5, color="#7048e8", label="object")
-        ax.plot(*obj[0], marker="o", ms=7, color="#7048e8")
-        ax.plot(*obj[-1], marker="X", ms=9, color="#7048e8")
+    tracks = {}                                       # object k -> its positions
+    for row in log:
+        objs = row.get("objects") or [row["target"]]
+        for k, o in enumerate(objs):
+            if o is not None:
+                tracks.setdefault(k, []).append(o)
+    many = len(tracks) > 1
+    for k, obj in tracks.items():
+        col = colours[k % len(colours)] if many else "#7048e8"
+        ax.plot([p[0] for p in obj], [p[1] for p in obj], lw=2.5, color=col, alpha=0.6 if many else 1,
+                ls="--" if many else "-", label=f"object {k + 1}" if many else "object")
+        ax.plot(*obj[0], marker="o", ms=7, color=col)
+        ax.plot(*obj[-1], marker="X", ms=9, color=col)
     ax.legend(loc="upper right", fontsize=8)
     return _png(fig)

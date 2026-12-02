@@ -2,9 +2,12 @@
 scene.py - decode the ARROW phone page's packets (../arrow/index.html) into
 car poses, and keep the latest frame for the controller.
 
-Packet (unchanged wire format, new meaning):
+Packet, one shared object (page "Objects: 1 shared Target"):
     [N, targetX, targetY, rear1X, rear1Y .. rearNX, rearNY, front1X, front1Y .. frontNX, frontNY]
-    0..254 across / down the 4:3 picture, 255 = not seen.
+Packet, one object per car (page "Objects: 1 per bot", N <= 3):
+    [0x80 | N, obj1X, obj1Y .. objNX, objNY, rears.., fronts..]      (1 + 6N bytes)
+    0..254 across / down the 4:3 picture, 255 = not seen. Object k is the
+    page's "Object k" colour; which car pushes which object is set on the laptop.
 The arrow page derives rear_i and front_i from car i's single triangle, so
 front_i belongs to car i (laptop_hub.parse_scene drops missing fronts and so
 loses that pairing - use decode_arrow_packet instead).
@@ -48,6 +51,8 @@ class Frame:
     robots: list[Optional[Pose]]        # index = robot ID (page "Bot i+1")
     raw: bytes
     img_target: Optional[tuple[float, float]] = None   # target in IMAGE coordinates
+    objects: Optional[list] = None      # one-object-per-car packets: object k's centre (or None)
+    img_objects: Optional[list] = None  # the same in IMAGE coordinates
 
 
 def endpoints(p: Pose) -> tuple[tuple[float, float], tuple[float, float]]:
@@ -79,14 +84,17 @@ def view_to_byte(x: float, y: float) -> tuple[int, int]:
 def decode_arrow_packet(raw: bytes, t: Optional[float] = None) -> Optional[Frame]:
     if len(raw) < 1:
         return None
-    n = raw[0]
-    if not 1 <= n <= MAX_CARS or len(raw) < 3 + 4 * n:
+    per_car = bool(raw[0] & 0x80)
+    n = raw[0] & 0x7F
+    m = n if per_car else 1                                   # objects in the packet
+    if not 1 <= n <= MAX_CARS or len(raw) < 1 + 2 * m + 4 * n:
         return None
-    target = byte_to_view(raw[1], raw[2])
+    objects = [byte_to_view(raw[1 + 2 * k], raw[2 + 2 * k]) for k in range(m)]
+    base = 1 + 2 * m                                          # first rear
     robots: list[Optional[Pose]] = []
     for i in range(n):
-        rear = byte_to_view(raw[3 + 2 * i], raw[4 + 2 * i])
-        front = byte_to_view(raw[3 + 2 * n + 2 * i], raw[4 + 2 * n + 2 * i])
+        rear = byte_to_view(raw[base + 2 * i], raw[base + 1 + 2 * i])
+        front = byte_to_view(raw[base + 2 * n + 2 * i], raw[base + 1 + 2 * n + 2 * i])
         if rear is None or front is None:
             robots.append(None)
             continue
@@ -97,7 +105,10 @@ def decode_arrow_packet(raw: bytes, t: Optional[float] = None) -> Optional[Frame
             continue
         robots.append(Pose((rear[0] + front[0]) / 2, (rear[1] + front[1]) / 2,
                            math.atan2(dy, dx), length))
-    return Frame(time.monotonic() if t is None else t, n, target, robots, bytes(raw))
+    t = time.monotonic() if t is None else t
+    if per_car:
+        return Frame(t, n, None, robots, bytes(raw), objects=objects)
+    return Frame(t, n, objects[0], robots, bytes(raw))
 
 
 IMAGE_CORNERS = ((0.0, 0.0), (ASPECT, 0.0), (ASPECT, 1.0), (0.0, 1.0))   # anticlockwise
@@ -336,6 +347,9 @@ class Tracker:
             self._img_lengths.append(r.length)
             robots.append(pose_from(self.rect.map(*rear), self.rect.map(*front)))
         frame = Frame(img.t, img.n, self.to_floor(img.target), robots, img.raw, img.target)
+        if img.objects is not None:
+            frame.objects = [self.to_floor(o) for o in img.objects]
+            frame.img_objects = list(img.objects)
         if self.smooth > 1:
             frame = self._smoothed(frame)
         self.latest = frame
@@ -378,13 +392,20 @@ class Tracker:
                 continue
             h.append(r)
             robots.append(_smooth(list(h)))
-        th = self._hist.setdefault("target", deque(maxlen=k))
-        target = None
-        if frame.target is not None:
-            th.append(frame.target)
-            med = lambda v: sorted(v)[len(v) // 2]
-            target = (med([p[0] for p in th]), med([p[1] for p in th]))
-        return Frame(frame.t, frame.n, target, robots, frame.raw, frame.img_target)
+        med = lambda v: sorted(v)[len(v) // 2]
+
+        def smooth_point(key, pt):
+            h = self._hist.setdefault(key, deque(maxlen=k))
+            if pt is None:
+                return None
+            h.append(pt)
+            return (med([q[0] for q in h]), med([q[1] for q in h]))
+
+        target = smooth_point("target", frame.target)
+        objects = (None if frame.objects is None else
+                   [smooth_point(("object", j), o) for j, o in enumerate(frame.objects)])
+        return Frame(frame.t, frame.n, target, robots, frame.raw, frame.img_target,
+                     objects, frame.img_objects)
 
     def add_listener(self, fn) -> None:
         self._listeners.append(fn)
