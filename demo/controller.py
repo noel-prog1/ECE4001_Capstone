@@ -51,10 +51,11 @@ class PushParams:
     push_arc_deg: float = 10.0      # same, while pushing
     push_abort_deg: float = 70.0    # pushing but object this far off-heading -> re-approach
     lost_contact: float = 1.3       # pushing car this far from its pushing position -> re-approach
-    yield_dist: float = 1.2         # stop if another car is this close ahead
+    min_gap: float = 1.1            # car centres kept this many car sizes apart
     edge_margin: float = 0.8        # keep approach targets this far inside the camera view (CL)
     # losing sight of things (glare, shadows, behind the object, out of frame)
     coast: float = 0.8              # s to keep driving on a car's last-seen (predicted) position
+                                    # (less for fast cars: at most about 2 car lengths blind)
     object_hold: float = 3.0        # s to keep using the object's last-seen position
     recover: float = 25.0           # then: s of search moves (undo last move, turn, back up, ...)
     edge_learn: float = 1.2         # lost this close to the picture edge (CL) -> keep away from there
@@ -116,7 +117,7 @@ class PushController:
     def reset(self) -> None:
         self.mode = ["approach"] * self.n
         self.slots: dict[int, float] = {}
-        self._active: Optional[frozenset] = None
+        self._pred: list[Optional[Pose]] = [None] * self.n
         self._hist = [deque(maxlen=24) for _ in range(self.n)]   # (t_effective, logical action)
 
     def last_logical(self, i: int) -> Optional[int]:
@@ -185,22 +186,30 @@ class PushController:
     # ------------------------------------------------------------------
     def step(self, robots: Sequence[Optional[Pose]], obj: Optional[Point], goal: Point,
              unit: Optional[float], now: Optional[float] = None, obs_t=None,
-             override: Optional[dict] = None,
-             heading_fix: Optional[dict] = None) -> tuple[list[Optional[int]], dict]:
+             override: Optional[dict] = None, heading_fix: Optional[dict] = None,
+             obstacles: Optional[dict] = None) -> tuple[list[Optional[int]], dict]:
         """robots[i] = Pose or None (not seen); obj = object centre; unit = 1 CL
         in floor units. obs_t = when each pose was observed (one time for all,
         or a list per car); with `now` each car's pose is predicted forward to
         when the new command takes effect. override = {car: logical action}
         replaces the plan for those cars (used for recovery). heading_fix =
         {car: (heading, time measured)} from another source (the compass), used
-        instead of the camera's heading for those cars.
+        instead of the camera's heading for those cars. obstacles = {car: Pose}:
+        best guesses for cars the camera cannot see, kept clear of (and their own
+        moves checked). Every move, planned or overridden, is checked so that no
+        car drives into another (_separate).
         Returns (actions, info); action None = stop ('x')."""
         if obs_t is not None and not isinstance(obs_t, (list, tuple)):
             obs_t = [obs_t] * self.n
         actions, info = self._step(robots, obj, goal, unit, now, obs_t, heading_fix or {})
+        logical = [info["logical"][i] if actions[i] is not None else None for i in range(self.n)]
         for i, a in (override or {}).items():
-            info["logical"][i] = a
-            actions[i] = FLIP.get(a, a) if self.p.turn_flip else a
+            logical[i] = a
+        info["yielding"] = []
+        if unit:
+            logical, info["yielding"] = self._separate(logical, unit, obstacles or {})
+        actions = [None if a is None else (FLIP.get(a, a) if self.p.turn_flip else a) for a in logical]
+        info["logical"] = [STOP if a is None else a for a in logical]
         if now is not None:
             for i in range(self.n):
                 self._hist[i].append((now + self.p.cmd_latency,
@@ -232,32 +241,45 @@ class PushController:
         px, py = -dy, dx                                     # its left-hand normal
         goal_dir = math.atan2(dy, dx)
 
-        active = frozenset(i for i, r in enumerate(robots) if r is not None)
-        if active != self._active:                           # (re)assign lanes
-            order = sorted(active, key=lambda i: (robots[i].x - ox) * px + (robots[i].y - oy) * py)
-            spacing = p.car_width * 1.15
-            m = len(order)
-            self.slots = {i: (k - (m - 1) / 2) * spacing for k, i in enumerate(order)}
-            self._active = active
+        # every car's pose predicted to when the new command takes effect
+        self._pred = [None] * n
+        for i, r in enumerate(robots):
+            if r is None:
+                continue
+            hd = r.heading + p.heading_offset.get(i, 0.0)
+            if now is not None and obs_t is not None and obs_t[i] is not None:
+                rx, ry, hd = self._predict(i, r.x, r.y, hd, obs_t[i] - p.cam_latency, now + p.cmd_latency, L)
+                if i in heading_fix:
+                    _, _, hd = self._predict(i, 0.0, 0.0, heading_fix[i][0], heading_fix[i][1],
+                                             now + p.cmd_latency, L)
+                self._pred[i] = Pose(rx, ry, hd, r.length)
+            else:
+                self._pred[i] = Pose(r.x, r.y, hd, r.length)
+
+        # Lanes side by side behind the object, one per car. A car keeps its lane
+        # for the whole run, also while it is out of sight, so cars never swap
+        # sides; lanes are re-ordered only when a new car first appears.
+        gap = p.min_gap * max(p.car_length, p.car_width)
+        spacing = max(p.car_width * 1.15, gap * 1.05)
+        new = [i for i in range(n) if self._pred[i] is not None and i not in self.slots]
+        if new:
+            lat = lambda i: ((self._pred[i].x - ox) * px + (self._pred[i].y - oy) * py
+                             if self._pred[i] is not None else self.slots[i] * L)
+            order = sorted(list(self.slots) + new, key=lat)
+            self.slots = {i: (j - (len(order) - 1) / 2) * spacing for j, i in enumerate(order)}
         info["lanes"] = dict(self.slots)
 
         push_back = p.object_depth / 2 + p.car_length / 2 + 0.05   # object centre -> pushing car centre
         obj_r = 0.5 * math.hypot(p.object_depth, p.object_width)
         clear = (obj_r + p.car_length / 2 + p.avoid) * L
 
-        for i, r in enumerate(robots):
+        for i in range(n):
+            r = self._pred[i]
             if r is None:
                 self.mode[i] = "approach"                    # unseen: stop, start over when seen
                 continue
+            hd = r.heading
             off = self.slots.get(i, 0.0) * L
-            hd = r.heading + p.heading_offset.get(i, 0.0)
-            if now is not None and obs_t is not None and obs_t[i] is not None:
-                rx, ry, hd = self._predict(i, r.x, r.y, hd, obs_t[i] - p.cam_latency,
-                                           now + p.cmd_latency, L)
-                if i in heading_fix:
-                    h_fix, t_fix = heading_fix[i]
-                    _, _, hd = self._predict(i, 0.0, 0.0, h_fix, t_fix, now + p.cmd_latency, L)
-                r = Pose(rx, ry, hd, r.length)
             cx, cy = ox - dx * push_back * L + px * off, oy - dy * push_back * L + py * off
             sx, sy = self._staging(cx, cy, dx, dy, L, info)
             d_contact = math.hypot(r.x - cx, r.y - cy)
@@ -287,10 +309,7 @@ class PushController:
                 tx, ty = ox + dx * 1.5 * L + px * off, oy + dy * 1.5 * L + py * off
                 a = drive_to(r.x, r.y, hd, tx, ty, 180.0, p.push_arc_deg)
 
-            a = self._give_way(i, r, hd, robots, a, L)
             info["logical"][i] = a
-            if p.turn_flip:
-                a = FLIP.get(a, a)
             actions[i] = a
             self.mode[i] = mode
             info["targets"][i] = (tx, ty)
@@ -329,25 +348,57 @@ class PushController:
         wide = clear * 1.15
         return (o[0] + wide * math.cos(th_car + step), o[1] + wide * math.sin(th_car + step))
 
-    def _give_way(self, i: int, r: Pose, hd: float, robots, a: int, L: float) -> int:
-        """Stop if another car is close ahead; in a face-off the higher-numbered
-        car backs up so the lower-numbered one can pass."""
-        if a not in (FWD, FWD_L, FWD_R):
-            return a
+    def _separate(self, logical: list, L: float, obstacles: dict) -> tuple[list, list]:
+        """Keep the cars apart. A move (forward, arc or reverse) that would bring
+        a car within min_gap car sizes of another car, and closer than it is
+        now, is replaced: an arc away from it if that is clear, otherwise a turn
+        away on the spot (turning on the spot is always allowed). A car held
+        up by a car of lower priority (pushing beats approaching, then the
+        lower number) makes that car back away, if it safely can.
+        Returns (actions, cars that had to yield)."""
+        p = self.p
+        poses = {i: q for i, q in enumerate(self._pred) if q is not None}
+        for i, q in obstacles.items():
+            poses.setdefault(i, q)
+        min_gap = p.min_gap * max(p.car_length, p.car_width) * L
+        reach = p.speed * L * 0.4                            # how far a car gets before we see it again
+        bend = 0.5 * p.turn_rate * 0.4                       # mean heading change of an arc over that time
 
-        def ahead(src: Pose, src_hd: float, dst: Pose) -> bool:
-            v = (dst.x - src.x, dst.y - src.y)
-            return (math.hypot(*v) < self.p.yield_dist * L and
-                    abs(wrap(math.atan2(v[1], v[0]) - src_hd)) < math.radians(40))
+        def conflicts(i: int, a) -> list:
+            if i not in poses or a not in (FWD, FWD_L, FWD_R, REV):
+                return []
+            x0, y0 = poses[i].x, poses[i].y
+            h = poses[i].heading + (bend if a == FWD_L else -bend if a == FWD_R else 0.0)
+            v = -0.65 if a == REV else 1.0
+            x1, y1 = x0 + v * reach * math.cos(h), y0 + v * reach * math.sin(h)
+            out = []
+            for j, q in poses.items():
+                if j == i:
+                    continue
+                d0 = math.hypot(x0 - q.x, y0 - q.y)
+                d1 = _seg_closest((x0, y0), (x1, y1), (q.x, q.y))
+                if d1 < min_gap and d1 < d0 - 1e-9:
+                    out.append(j)
+            return out
 
-        for j, o in enumerate(robots):
-            if j == i or o is None or not ahead(r, hd, o):
+        prio = lambda i: (self.mode[i] == "push", -i)
+        out, yielding, make_way = list(logical), [], set()
+        for i, a in enumerate(logical):
+            blockers = conflicts(i, a)
+            if not blockers:
                 continue
-            o_hd = o.heading + self.p.heading_offset.get(j, 0.0)
-            if ahead(o, o_hd, r):                            # face-off
-                return REV if i > j else STOP
-            return STOP
-        return a
+            yielding.append(i)
+            make_way.update(j for j in blockers if self._pred[j] is not None and prio(j) < prio(i))
+            out[i] = STOP
+            if a in (FWD, FWD_L, FWD_R) and i in poses:      # steer round it: arc, else turn away
+                q = poses[blockers[0]]
+                side = wrap(math.atan2(q.y - poses[i].y, q.x - poses[i].x) - poses[i].heading)
+                away_arc, away_rot = (FWD_R, ROT_R) if side > 0 else (FWD_L, ROT_L)
+                out[i] = away_arc if not conflicts(i, away_arc) else away_rot
+        for j in make_way:                                   # a lower-priority car in the way backs off
+            if out[j] in (STOP, ROT_L, ROT_R) and not conflicts(j, REV):
+                out[j] = REV
+        return out, yielding
 
 
 class DemoBrain:
@@ -653,7 +704,7 @@ class DemoBrain:
                 track.append("not seen")
                 continue
             pose, t_seen = self._last[i]
-            if frame.t - t_seen <= p.coast:                  # brief dropout: keep going
+            if frame.t - t_seen <= min(p.coast, 2.0 / max(p.speed, 0.1)):   # brief dropout (<= ~2 car lengths blind)
                 robots.append(pose)
                 obs_t.append(t_seen)
                 hn = S.heading_now(i, now, self.ctrl.moving_at(i, now)) if S and S.ready(i) else None
@@ -693,8 +744,19 @@ class DemoBrain:
                 self._last_obj = (est, frame.t)
                 self.stats["sonar_object"] += 1
         goal = tracker.to_floor(self.goal_img)
+        obstacles = {}                                       # best guesses for cars out of sight
+        for i in range(self.n):
+            if robots[i] is not None or self._last[i] is None or now - (self._lost_at[i] or now) > p.recover:
+                continue
+            pose = self._last[i][0]
+            h = pose.heading + p.heading_offset.get(i, 0.0)
+            if self._dr[i] is not None:
+                hn = S.heading_now(i, now, self.ctrl.moving_at(i, now))
+                obstacles[i] = Pose(self._dr[i][0], self._dr[i][1], hn[0] if hn else h, pose.length)
+            else:
+                obstacles[i] = Pose(pose.x, pose.y, h, pose.length)
         actions, info = self.ctrl.step(robots, obj, goal, unit, now=now, obs_t=obs_t,
-                                       override=override, heading_fix=fix)
+                                       override=override, heading_fix=fix, obstacles=obstacles)
         info["track"] = track
         info["object_track"] = obj_track
         info["goal"] = goal

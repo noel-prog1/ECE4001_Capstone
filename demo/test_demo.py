@@ -430,6 +430,39 @@ class RealTimeSim(unittest.TestCase):
         self.assertTrue(res["success"], res)
 
 
+class Cooperation(unittest.TestCase):
+    """Cars working together: fixed lanes, and no car driving into another."""
+
+    def test_cars_never_drive_into_each_other(self):
+        c = PushController(2, PushParams())
+        L = 0.07
+        c._pred = [Pose(0.40, 0.5, 0.0, L), Pose(0.48, 0.5, math.pi, L)]   # facing, 1.1 CL apart
+        logical, _ = c._separate([FWD, FWD], L, {})
+        self.assertNotIn(FWD, logical)
+        c._pred = [Pose(0.40, 0.5, 0.0, L), Pose(0.33, 0.5, 0.0, L)]     # car 1 right behind car 0
+        logical, yielding = c._separate([REV, STOP], L, {})
+        self.assertNotEqual(logical[0], REV)                             # no reversing into it
+        self.assertEqual(yielding, [0])
+
+    def test_unseen_car_is_still_avoided(self):
+        c = PushController(2, PushParams())
+        L = 0.07
+        c._pred = [Pose(0.40, 0.5, 0.0, L), None]
+        logical, _ = c._separate([FWD, None], L, {1: Pose(0.48, 0.5, 0.0, L)})
+        self.assertNotEqual(logical[0], FWD)
+
+    def test_lanes_kept_while_a_car_is_out_of_sight(self):
+        c = PushController(2, PushParams())
+        L, obj, goal = 0.07, (0.6, 0.5), (1.2, 0.5)
+        cars = [Pose(0.3, 0.6, 0.0, L), Pose(0.3, 0.4, 0.0, L)]
+        _, info = c.step(cars, obj, goal, L)
+        lanes = dict(info["lanes"])
+        self.assertGreater(lanes[0], lanes[1])                           # car 0 on the left
+        c.step([None, cars[1]], obj, goal, L)                            # car 0 out of sight
+        _, info = c.step([Pose(0.3, 0.35, 0.0, L), Pose(0.3, 0.6, 0.0, L)], obj, goal, L)
+        self.assertEqual(info["lanes"], lanes)                           # no swapping
+
+
 class SensorFusion(unittest.TestCase):
     """The cars' compass and ultrasonic sensor backing up the camera."""
 
@@ -486,6 +519,8 @@ class SensorFusion(unittest.TestCase):
         S = self._sensors(core)
         S.set_offset(0, wrap(0.0 - S._raw(0, core.magnetometer(0))))
         self._readings(S, core, [0.1 * k for k in range(10)])
+        self.assertFalse(S.ready(0))                            # not yet confirmed by driving
+        S.learn_motion(0, 0.0, 0.5)
         tr, brain = Tracker(), DemoBrain(1, PushParams(), goal_img=(1.1, 0.5), sensors=S)
         tr.on_packet(LostCars._pkt((0.5, 0.5, math.pi)), 0.5)   # camera: facing the other way
         brain.decide(tr, 0.5)
@@ -498,6 +533,7 @@ class SensorFusion(unittest.TestCase):
         S = self._sensors(core)
         S.set_offset(0, wrap(0.0 - S._raw(0, core.magnetometer(0))))
         self._readings(S, core, [0.1 * k for k in range(20)])
+        S.learn_motion(0, 0.0, 0.5)
         tr, brain = Tracker(), DemoBrain(1, PushParams(), goal_img=(0.3, 0.5), sensors=S)
         tr.on_packet(LostCars._pkt((1.2, 0.5, 0.0)), 0.0)       # near the right edge, facing out
         brain.decide(tr, 0.0)

@@ -37,9 +37,9 @@ const SESSION_RESET_MS = 1000  // after this much silence any seq starts a new s
 //   FWD  -> ~0.20 m/s  (drives ~40 cm in 2 s)
 //   SPIN -> ~3 rad/s   (one full turn in ~2.1 s)
 // The simulator the policy was trained in uses exactly those speeds.
-const FWD = 40
+const FWD = 20
 const SPIN = 22                // measured: 12 -> no turn, 20 -> 1.65 rad/s, 30 -> 7.7 rad/s
-const REV = -26                // simulator reverses at 0.65 x forward speed
+const REV = -13                // simulator reverses at 0.65 x forward speed
 
 // ---------------- state ----------------
 let BOT_ID = -1                // -1 = not assigned yet

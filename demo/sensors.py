@@ -321,6 +321,7 @@ class CarSensors:
         self.offset: list[dict] = [{} for _ in range(n)]          # "off" / "on" -> radians
         self._init: list[list] = [[] for _ in range(n)]
         self._contra = [0] * n
+        self.confirmed = [False] * n
         self.learned = [0] * n
         self.rejected = [0] * n
         self.turned_round = [0] * n
@@ -345,11 +346,15 @@ class CarSensors:
         return self.compass[i].fitted
 
     def ready(self, i: int) -> bool:
-        return self.compass[i].fitted and bool(self.offset[i])
+        """Compass zero set AND confirmed by a straight drive: only then may the
+        compass overrule the camera or steer a car it cannot see."""
+        return self.compass[i].fitted and bool(self.offset[i]) and self.confirmed[i]
 
     def set_offset(self, i: int, offset: float) -> None:
-        """Zero from a calibration against the camera (motors off)."""
+        """Zero from a calibration against the camera (motors off); still to be
+        confirmed by a straight drive."""
         self.offset[i] = {"off": offset}
+        self.confirmed[i] = False
 
     def _raw(self, i: int, mag) -> float:
         return self.compass[i].sign * self.compass[i].raw_angle(mag)
@@ -411,15 +416,20 @@ class CarSensors:
             del buf[:-3]
             if len(buf) == 3 and circ_std_deg(buf) < 25.0:
                 self.offset[i]["on"] = circ_mean(buf)
+                self.confirmed[i] = True
             return
-        if abs(wrap(obs - off)) > math.radians(120):
+        e = abs(wrap(obs - off))
+        if e > math.radians(120):
             self._contra[i] += 1
+            self.confirmed[i] = False
             if self._contra[i] >= 2:
                 self.offset[i] = {k: wrap(v + math.pi) for k, v in self.offset[i].items()}
                 self._contra[i] = 0
                 self.turned_round[i] += 1
         else:
             self._contra[i] = 0
+            if e <= math.radians(45):
+                self.confirmed[i] = True
 
     # -- ultrasonic ------------------------------------------------------------------
     def sonar_gap_cm(self, i: int, now: float, window: float = 0.45) -> Optional[float]:
@@ -439,6 +449,7 @@ class CarSensors:
 
     def summary(self) -> dict:
         return {"compass_ready": [self.ready(i) for i in range(self.n)],
+                "compass_confirmed": list(self.confirmed),
                 "offset_deg": [{k: round(math.degrees(v), 1) for k, v in o.items()} for o in self.offset],
                 "learned": list(self.learned), "rejected": list(self.rejected),
                 "turned_round": list(self.turned_round)}
