@@ -255,6 +255,8 @@ class BotLink:
         if not self.connected:
             return False
         async with self._write_lock:
+            if not self.connected:
+                return False
             try:
                 # without response (when allowed) -> lower latency.
                 await self.client.write_gatt_char(
@@ -262,8 +264,8 @@ class BotLink:
                     response=self._write_response)
                 return True
             except Exception as exc:          # noqa: BLE001
-                log.warning("send to bot %d failed: %s", self.index, exc)
-                self.connected = False
+                log.warning("UART write to bot %d (%s) failed: %s", self.index, self.name, exc)
+                self._handle_disconnect(self.client)
                 return False
 
 
@@ -438,6 +440,7 @@ class Hub:
         self.names = names or []
         self.max_bots = min(max_bots, MAX_BOTS)
 
+        self._send_lock = asyncio.Lock()
         self.bots: list[BotLink] = []                  # connected bots
         self.latest_camera: Optional[CameraPacket] = None   # most recent packet
         self._phone = PhoneLink(self._handle_phone_packet)
@@ -473,8 +476,12 @@ class Hub:
             raise ValueError(f"message is {len(text)} bytes; limit is {MAX_MESSAGE_BYTES}")
 
         targets = self.bots if bot == "all" else [b for b in self.bots if b.index == bot]
-        results = await asyncio.gather(*(b.send_line(text) for b in targets))
-        return sum(results)
+        # Avoid concurrent GATT writes across peripherals on the same adapter.
+        delivered = 0
+        async with self._send_lock:
+            for target in targets:
+                delivered += await target.send_line(text)
+        return delivered
 
     # -- internals ---------------------------------------------------------
 

@@ -7,11 +7,11 @@ import unittest
 import _paths  # noqa: F401
 import protocol
 from controller import (FWD, FWD_L, REV, ROT_L, ROT_R, STOP, DemoBrain, PushController,
-                        PushParams, drive_to)
+                        PushParams, SpinWatch, drive_to)
 from runner import DemoRunner
-from scene import (Pose, Rectifier, Tracker, ViewBounds, byte_to_view, decode_arrow_packet,
-                   view_to_byte)
-from sim import TILTED, SimCore, SimWorld, simulate
+from scene import (ASPECT, Pose, Rectifier, Tracker, ViewBounds, byte_to_view, decode_arrow_packet,
+                   encode_live_goal_packet, view_to_byte)
+from sim import HANDHELD, TILTED, SimCore, SimWorld, simulate
 
 # printed by the vision group's `node test_arrow.cjs --packet`: 3 bots, bot 2 hidden
 NODE_PACKET = bytes([3, 32, 42, 70, 116, 255, 255, 200, 116, 87, 116, 255, 255, 183, 116])
@@ -28,6 +28,42 @@ class Decoding(unittest.TestCase):
         self.assertAlmostEqual(r0.x, (70 + 87) / 2 / 254 * 4 / 3, places=6)
         self.assertAlmostEqual(r0.y, 1 - 116 / 254, places=6)
         self.assertAlmostEqual(f.target[0], 32 / 254 * 4 / 3, places=6)
+
+    # printed by `node test_arrow.cjs --goal-packet`: goal, 3 objects (one hidden), bot 2 hidden
+    PAGE_GOAL_PACKET = bytes([195, 191, 31, 192, 255, 255, 251, 1, 0, 192,
+                              255, 255, 3, 248, 253, 255, 255, 207, 15])
+
+    def test_live_goal_from_browser_and_unseen_car_stops_all_cars(self):
+        raw = self.PAGE_GOAL_PACKET
+        tracker = Tracker(smooth=3)
+        tracker.on_packet(raw, 1.0)
+        frame = tracker.latest
+        self.assertEqual(frame.img_goal, (2 / 3, 0.5))
+        self.assertEqual(frame.img_objects, [(0, 0), None, (4 / 3, 1)])
+        self.assertIsNone(frame.robots[1])
+        self.assertIsNone(decode_arrow_packet(raw[:-1]))
+        brain = DemoBrain(3, PushParams(stop_on_lost_robot=True), None)
+        actions, info = brain.decide(tracker, 1.0)
+        self.assertEqual(actions, [None] * 3)                   # car 1 not seen yet: nobody moves
+        self.assertIn("Robot marker missing (car 1)", info["status"])
+
+    def test_python_encoder_matches_the_page(self):
+        px = lambda x, y: (x / 320 * ASPECT, 1 - y / 240)        # page pixels (320 x 240) -> image
+        raw = encode_live_goal_packet(px(160, 120), [px(0, 240), None, px(320, 0)],
+                                      [px(0, 0), None, px(160, 0)], [px(320, 240), None, px(160, 240)], True)
+        self.assertEqual(raw, self.PAGE_GOAL_PACKET)
+        shared = encode_live_goal_packet((0.4, 0.6), [(1.0, 0.2)], [(0.1, 0.1)] * 4, [(0.2, 0.1)] * 4, False)
+        self.assertLessEqual(len(shared), 20)                    # 4 cars still fit in one write
+        f = decode_arrow_packet(shared)
+        self.assertEqual((f.n, f.objects), (4, None))
+        self.assertAlmostEqual(f.img_goal[0], 0.4, delta=0.01)
+        self.assertAlmostEqual(f.target[1], 0.2, delta=0.01)
+
+    def test_smoothing_includes_the_goal(self):
+        tr = Tracker(smooth=3)
+        for t, gx in ((0.0, 0.5), (0.08, 1.0), (0.16, 0.52)):   # one wild reading
+            tr.on_packet(encode_live_goal_packet((gx, 0.5), [(0.3, 0.3)], [(0.1, 0.1)], [(0.2, 0.1)], False), t)
+        self.assertAlmostEqual(tr.latest.img_goal[0], 0.52, delta=0.01)
 
     def test_y_points_up(self):
         # front higher in the picture (smaller byte y) = heading +90 deg
@@ -637,6 +673,75 @@ class SensorFusion(unittest.TestCase):
                     self.assertTrue(r["success"], seed)
                 times[sens].append(r["time"])
         self.assertLess(sum(times[True]), 0.6 * sum(times[False]))
+
+
+class LiveGoalAndSafety(unittest.TestCase):
+    """Goal dot found in every frame; cars pause (not restart) while a marker is
+    hidden; a car turning on the spot too long ends the run."""
+    GOAL, OBJS = (0.95, 0.5), [(0.55, 0.32), (0.55, 0.68)]
+    CARS = [((0.20, 0.30), (0.27, 0.30)), ((0.20, 0.70), (0.27, 0.70))]
+
+    def feed(self, tr, t, goal=GOAL, objs=OBJS, seen=(True, True)):
+        rears = [c[0] if s else None for c, s in zip(self.CARS, seen)]
+        fronts = [c[1] if s else None for c, s in zip(self.CARS, seen)]
+        tr.on_packet(encode_live_goal_packet(goal, objs, rears, fronts, True), t)
+
+    def run_steps(self, brain, tr, t0, t1, **kw):
+        t, out = t0, None
+        while t <= t1 + 1e-9:
+            self.feed(tr, t, **kw)
+            out = brain.decide(tr, t)
+            t += 0.14
+        return out
+
+    def test_flicker_is_ridden_out_and_a_pause_keeps_progress(self):
+        tr, brain = Tracker(), DemoBrain(2, PushParams(stop_on_lost_robot=True), None)
+        actions, _ = self.run_steps(brain, tr, 0.0, 0.56)
+        self.assertTrue(any(a is not None for a in actions))
+        spots = list(brain.ctrl.spots)                          # each object's place at the goal
+        actions, info = self.run_steps(brain, tr, 0.70, 1.12, seen=(True, False))   # 0.56 s hidden
+        self.assertTrue(any(a is not None for a in actions), info["status"])
+        actions, info = self.run_steps(brain, tr, 1.26, 1.82, seen=(True, False))   # > 0.8 s hidden
+        self.assertEqual(actions, [None, None])
+        self.assertIn("Robot marker missing (car 1)", info["status"])
+        self.assertEqual(brain.ctrl.spots, spots)              # paused, not restarted
+        actions, _ = self.run_steps(brain, tr, 1.96, 2.24)      # car 1 back: carries on
+        self.assertTrue(any(a is not None for a in actions))
+
+    def test_hidden_goal_dot_is_held_while_something_stands_on_it(self):
+        tr, brain = Tracker(), DemoBrain(2, PushParams(), None)
+        self.run_steps(brain, tr, 0.0, 0.28)
+        _, info = self.run_steps(brain, tr, 0.42, 2.8, goal=None)          # briefly hidden: held
+        self.assertNotIn("Goal marker missing", info["status"])
+        _, info = self.run_steps(brain, tr, 2.94, 3.8, goal=None)          # > 3 s, nothing near it
+        self.assertIn("Goal marker missing", info["status"])
+
+        tr, brain = Tracker(), DemoBrain(2, PushParams(), None)
+        near = [(0.97, 0.47), self.OBJS[1]]                               # object 1 delivered onto the dot
+        self.run_steps(brain, tr, 0.0, 0.28, objs=near)
+        _, info = self.run_steps(brain, tr, 0.42, 6.0, goal=None, objs=near)
+        self.assertNotIn("Goal marker missing", info["status"])
+
+    def test_spin_watch(self):
+        w = SpinWatch(2, 1.0)
+        self.assertIsNone(w.update([ROT_L, FWD], 0.0))
+        self.assertIsNone(w.update([ROT_R, FWD], 0.6))          # still turning on the spot
+        self.assertEqual(w.update([ROT_L, STOP], 1.0), 0)
+        w = SpinWatch(1, 1.0)
+        for t, a in ((0.0, ROT_L), (0.5, FWD), (1.2, ROT_L)):    # a break resets the clock
+            self.assertIsNone(w.update([a], t))
+        self.assertIsNone(SpinWatch(1, 0.0).update([ROT_L], 99.0))   # 0 = off
+
+    def test_handheld_camera_and_goal_dot_three_cars(self):
+        for seed in range(6):
+            core = SimCore(3, seed=seed, sway=HANDHELD, objects_per_car=True, dropout=0.03, dropout_frames=4)
+            core.goal_dot = core.to_world(*core.random_goal(random.Random(seed), clear_of_cars=0.15))
+            self.assertTrue(core.packet()[0] & 0x40)            # live-goal packets, as the page sends
+            p = PushParams.from_cm(9.0, 10.0, 9.0, 14.0, 14.0, stop_on_lost_robot=True, max_spin_s=4.0)
+            p.cam_latency += 0.08                               # SMOOTH = 3
+            r = simulate(core, p, None, seconds=150, smooth=3)
+            self.assertTrue(r["success"], (seed, r["reason"]))
+            self.assertLess(r["goal_err_cm"], 0.7 * 9.0, seed)   # really at the dot, not just in view
 
 
 if __name__ == "__main__":

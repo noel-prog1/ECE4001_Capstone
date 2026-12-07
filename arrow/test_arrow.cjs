@@ -4,8 +4,8 @@ const vm = require("node:vm");
 
 const html = fs.readFileSync(__dirname + "/index.html", "utf8");
 const pure = html.split("/*PURE*/")[1].split("/*END_PURE*/")[0];
-const { analyze, arrowPose, buildPacket, buildObjectsPacket } = vm.runInNewContext(
-  pure + "\n({ analyze, arrowPose, buildPacket, buildObjectsPacket })", { MIN_BLOB: 4, NO_VALUE: 255 }
+const { analyze, arrowPose, buildPacket, buildObjectsPacket, buildLiveGoalPacket } = vm.runInNewContext(
+  pure + "\n({ analyze, arrowPose, buildPacket, buildObjectsPacket, buildLiveGoalPacket })", { MIN_BLOB: 4, NO_VALUE: 255 }
 );
 
 const w = 320, h = 240;
@@ -58,3 +58,12 @@ for (let degrees = 0; degrees < 360; degrees += 15) {
   assert.deepEqual(Array.from(pk.slice(13, 19)), [254, 254, 255, 255, 127, 254]);
 }
 if (!process.argv.includes("--packet")) console.log("PASS: three robot IDs, 24 rotations, center, heading and missing data; one-object-per-bot packet.");
+
+// Matches the three-car decoding fixture in demo/test_demo.py.
+const goalPacket = buildLiveGoalPacket({x: 160, y: 120},
+  [{x: 0, y: 240}, null, {x: 320, y: 0}],
+  [{rear: {x: 0, y: 0}, front: {x: 320, y: 240}}, null,
+   {rear: {x: 160, y: 0}, front: {x: 160, y: 240}}], 320, 240, true);
+assert.deepEqual(Array.from(goalPacket),
+  [195, 191, 31, 192, 255, 255, 251, 1, 0, 192, 255, 255, 3, 248, 253, 255, 255, 207, 15]);
+if (process.argv.includes("--goal-packet")) console.log(JSON.stringify(Array.from(goalPacket)));

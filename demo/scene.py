@@ -53,6 +53,7 @@ class Frame:
     img_target: Optional[tuple[float, float]] = None   # target in IMAGE coordinates
     objects: Optional[list] = None      # one-object-per-car packets: object k's centre (or None)
     img_objects: Optional[list] = None  # the same in IMAGE coordinates
+    img_goal: Optional[tuple[float, float]] = None
 
 
 def endpoints(p: Pose) -> tuple[tuple[float, float], tuple[float, float]]:
@@ -81,11 +82,43 @@ def view_to_byte(x: float, y: float) -> tuple[int, int]:
     return q(x / ASPECT), q(1.0 - y)
 
 
+def encode_live_goal_packet(goal, objects, rears, fronts, per_car: bool) -> bytes:
+    """The arrow page's live-goal packet (buildLiveGoalPacket in arrow/index.html),
+    built from IMAGE coordinates (or None = not seen); used by the simulator and
+    the tests. Every value is 7 bits (0-126 across/down the picture, 127 = not
+    seen), packed least significant bit first after the header byte, so goal,
+    objects and up to 3-4 cars fit in one 20-byte Bluetooth write."""
+    def q(p):
+        if p is None:
+            return [127, 127]
+        return [max(0, min(126, round(p[0] / ASPECT * 126))), max(0, min(126, round((1.0 - p[1]) * 126)))]
+    values = [*q(goal)] + [v for pts in (objects, rears, fronts) for p in pts for v in q(p)]
+    packed = sum(v << (7 * i) for i, v in enumerate(values))
+    head = 0x40 | (0x80 if per_car else 0) | len(rears)
+    return bytes([head]) + packed.to_bytes((7 * len(values) + 7) // 8, "little")
+
+
 def decode_arrow_packet(raw: bytes, t: Optional[float] = None) -> Optional[Frame]:
     if len(raw) < 1:
         return None
     per_car = bool(raw[0] & 0x80)
-    n = raw[0] & 0x7F
+    live_goal = bool(raw[0] & 0x40)
+    n = raw[0] & 0x3F
+    if not 1 <= n <= MAX_CARS:
+        return None
+    if live_goal:
+        count = 2 * (1 + (n if per_car else 1) + 2 * n)
+        if len(raw) != 1 + (7 * count + 7) // 8:
+            return None
+        packed = int.from_bytes(raw[1:], "little")
+        coords = [(packed >> (7 * i)) & 127 for i in range(count)]
+        goal_x, goal_y = coords[:2]
+        # Reuse the legacy scene decoding after restoring its coordinate scale.
+        scale = lambda v: NO_VALUE if v == 127 else round(v * 254 / 126)
+        frame = decode_arrow_packet(bytes([raw[0] & ~0x40, *map(scale, coords[2:])]), t)
+        frame.raw = bytes(raw)
+        frame.img_goal = byte_to_view(scale(goal_x), scale(goal_y))
+        return frame
     m = n if per_car else 1                                   # objects in the packet
     if not 1 <= n <= MAX_CARS or len(raw) < 1 + 2 * m + 4 * n:
         return None
@@ -352,6 +385,9 @@ class Tracker:
             frame.img_objects = list(img.objects)
         if self.smooth > 1:
             frame = self._smoothed(frame)
+            frame.img_goal = self._smooth_point("goal", img.img_goal)   # same delay as the cars
+        else:
+            frame.img_goal = img.img_goal
         self.latest = frame
         self.count += 1
         self._lengths.extend(r.length for r in frame.robots if r is not None)
@@ -392,20 +428,20 @@ class Tracker:
                 continue
             h.append(r)
             robots.append(_smooth(list(h)))
-        med = lambda v: sorted(v)[len(v) // 2]
-
-        def smooth_point(key, pt):
-            h = self._hist.setdefault(key, deque(maxlen=k))
-            if pt is None:
-                return None
-            h.append(pt)
-            return (med([q[0] for q in h]), med([q[1] for q in h]))
-
-        target = smooth_point("target", frame.target)
+        target = self._smooth_point("target", frame.target)
         objects = (None if frame.objects is None else
-                   [smooth_point(("object", j), o) for j, o in enumerate(frame.objects)])
+                   [self._smooth_point(("object", j), o) for j, o in enumerate(frame.objects)])
         return Frame(frame.t, frame.n, target, robots, frame.raw, frame.img_target,
                      objects, frame.img_objects)
+
+    def _smooth_point(self, key, pt):
+        """Median of the point's last `smooth` sightings (None while not seen)."""
+        h = self._hist.setdefault(key, deque(maxlen=self.smooth))
+        if pt is None:
+            return None
+        h.append(pt)
+        med = lambda v: sorted(v)[len(v) // 2]
+        return (med([q[0] for q in h]), med([q[1] for q in h]))
 
     def add_listener(self, fn) -> None:
         self._listeners.append(fn)

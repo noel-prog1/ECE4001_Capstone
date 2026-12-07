@@ -37,7 +37,9 @@ Y<id>:<mx>,<my>,<mz>,<cm>  car → laptop: magnetic field (µT, board axes), ult
 * **Which car is which** is decided in one place: the `names` list on the laptop, robot 0 first. Each micro:bit has a fixed 5-letter name (press **B** on the car to scroll it). On every connect the laptop sends that car its ID. A car without an ID ignores all commands, so a rebooted car can't drive as the wrong robot.
 * Robot 0 wears the page's "Bot 1" colour, robot 1 "Bot 2", and so on.
 * Each car reads only its own slot and ignores duplicate or out-of-order sequence numbers. It **stops by itself if no command arrives for 300 ms**, and immediately on disconnect.
-* If a car drops, the laptop reconnects it and re-sends its ID automatically.
+* If a car drops, or a write to it fails, the laptop reconnects it and re-sends its ID automatically.
+* The laptop writes to the cars one at a time (writes to several cars at once on the same adapter are unreliable). Pings and telemetry requests go only to the car they name.
+* `BleDirectLink.check_commands()` checks every car without moving it: it re-sends the ID and pings the firmware, reporting *OK*, *missing or ambiguous*, *disconnected*, *ID write failed* or *no firmware reply*. The demo notebook runs it before any car moves.
 
 ## Flashing the cars
 
@@ -68,6 +70,7 @@ The arrow page (`../arrow/`) sends one of two formats, 0–254 across/down the p
 ```
 one shared object:   [N, target x,y, rear x,y * N, front x,y * N]                 N <= 4
 one object per car:  [0x80 | N, object x,y * N, rear x,y * N, front x,y * N]      N <= 3, 1 + 6N bytes
+with a goal dot:     [0x40 | (0x80 per car) | N, goal x,y, then as above]          7-bit values, packed, <= 19 bytes
 ```
 
-The second is what the trained policy (`reference/Cutebot_Project.zip`) needs: one assigned object per car, all pushed to one goal. `demo/scene.decode_arrow_packet` decodes both; `laptop_hub.parse_scene` only understands the first (the raw bytes are passed on either way).
+The second is what the trained policy (`reference/Cutebot_Project.zip`) needs: one assigned object per car, all pushed to one goal. The third is sent once the page's *Goal marker* colour is taught (details in `../arrow/README.md`). `demo/scene.decode_arrow_packet` decodes all three; `laptop_hub.parse_scene` only understands the first (the raw bytes are passed on either way).

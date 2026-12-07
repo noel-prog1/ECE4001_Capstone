@@ -141,6 +141,9 @@ class FakeBotLink:
             raise OSError("simulated connect failure")
         self.connected = True
 
+    async def disconnect(self):
+        self.connected = False
+
     async def send_line(self, text):
         if self.connected:
             self.sent.append(text)
@@ -149,8 +152,9 @@ class FakeBotLink:
 
 class FakeHub:
     """Stands in for laptop_hub.Hub; connects bots in a scrambled order."""
-    def __init__(self, on_bot_disconnect, **_kw):
+    def __init__(self, on_bot_disconnect, on_bot_message, **_kw):
         self.on_bot_disconnect = on_bot_disconnect
+        self.on_bot_message = on_bot_message
         self.bots = [FakeBotLink(1, "BBC micro:bit [zavog]", connect_failures=2),
                      FakeBotLink(2, "BBC micro:bit [tuzov]"),
                      FakeBotLink(3, "BBC micro:bit [gatep]")]
@@ -159,7 +163,14 @@ class FakeHub:
     async def stop(self): ...
 
     async def send(self, _target, text):
-        return sum([await b.send_line(text) for b in self.bots])
+        delivered = 0
+        for b in self.bots:
+            if _target == "all" or b.index == _target:
+                ok = await b.send_line(text)
+                delivered += ok
+                if ok and text.startswith("P"):
+                    self.on_bot_message(b.index, "R" + text[1:])
+        return delivered
 
 
 class BleDirect(unittest.TestCase):
@@ -172,6 +183,15 @@ class BleDirect(unittest.TestCase):
             return {b.name[-6:-1]: b.sent for b in link.hub.bots}
         sent = asyncio.run(run())
         self.assertEqual(sent, {"zavog": ["I2"], "tuzov": ["I0"], "gatep": ["I1"]})
+
+    def test_preflight_pings_each_bot_by_assigned_id(self):
+        async def run():
+            link = links.BleDirectLink(self.NAMES, hub_cls=FakeHub)
+            await link.start()
+            reports = await link.check_commands()
+            self.assertTrue(all(report["status"].startswith("OK") for report in reports))
+            self.assertEqual([b.sent[-1] for b in link.hub.bots], ["P2:3", "P0:1", "P1:2"])
+        asyncio.run(run())
 
     def test_reconnect_reassigns_id(self):
         async def run():

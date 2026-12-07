@@ -11,9 +11,27 @@ No micro:bits needed.
 import argparse
 import asyncio
 import logging
+import sys
 import time
+from pathlib import Path
 
 from laptop_hub import Hub
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "demo"))
+from scene import decode_arrow_packet  # noqa: E402  (reads every arrow-page packet format)
+
+
+def summary(raw: bytes) -> str:
+    f = decode_arrow_packet(raw)
+    if f is None:
+        return "unreadable packet"
+    seen = lambda pts: [k + 1 for k, p in enumerate(pts) if p is not None]
+    text = f"bots seen {seen(f.robots)} of {f.n}"
+    text += f", objects seen {seen(f.objects)}" if f.objects is not None else \
+        f", target {'seen' if f.target else 'not seen'}"
+    if raw[0] & 0x40:
+        text += f", goal marker {'seen' if f.img_goal else 'not seen'}"
+    return text
 
 
 async def main() -> None:
@@ -39,7 +57,7 @@ async def main() -> None:
             await asyncio.sleep(1.0)
             p = hub.latest_camera
             if count != last and p is not None:
-                print(f"{count:6d} packets  {count - last:3d}/s  {len(p.raw)} B  {p.scene}")
+                print(f"{count:6d} packets  {count - last:3d}/s  {len(p.raw)} B  {summary(p.raw)}")
             last = count
     finally:
         await hub.stop()

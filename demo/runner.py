@@ -26,7 +26,7 @@ from typing import Callable, Optional
 
 import _paths  # noqa: F401
 import protocol
-from controller import FLIP, FWD, REV, ROT_L, ROT_R, DemoBrain, PushParams, drive_to, wrap
+from controller import FLIP, FWD, REV, ROT_L, ROT_R, DemoBrain, PushParams, SpinWatch, drive_to, wrap
 from scene import Frame, Tracker
 from sensors import Compass, circ_mean
 
@@ -236,6 +236,10 @@ class DemoRunner:
         to front. Needs ~20 cm clear around the car."""
         rep = {"car": i, "ok": False, "problems": [], "warnings": []}
         before = await self.snapshot()
+        if before["frames"] == 0:
+            rep["problems"].append("No camera data: the phone page stopped sending (keep it open, in front, "
+                                   "and connected)")
+            return rep
         if i not in before["cars"]:
             rep["problems"].append(f"Marker not detected (page 'Bot {i + 1} arrow')")
             return rep
@@ -447,10 +451,11 @@ class DemoRunner:
         return reports
 
     # -- the demo ------------------------------------------------------------
-    async def run(self, goal: tuple[float, float], seconds: float = 180.0,
+    async def run(self, goal: Optional[tuple[float, float]], seconds: float = 180.0,
                   on_update: Optional[Callable] = None, update_every: float = 0.5) -> dict:
         """Push the object to `goal` (IMAGE coordinates) until it is held there,
-        `seconds` pass, or request_stop(). Always stops the cars at the end.
+        `seconds` pass, or request_stop(). Use None to follow the live goal marker.
+        Always stops the cars at the end.
         on_update(runner, frame, info) is called ~every update_every s; it may
         be async and is run in the background so it never delays commands."""
         self._stop_requested = False
@@ -461,6 +466,7 @@ class DemoRunner:
         t0 = time.monotonic()
         t_next, last_upd, last_keep = t0, -math.inf, t0
         info: dict = {}
+        spin = SpinWatch(self.n, self.params.max_spin_s)
         result = {"success": False, "reason": "Time limit reached"}
         try:
             while True:
@@ -472,6 +478,10 @@ class DemoRunner:
                     break
                 frame = self.tracker.latest
                 actions, info = brain.decide(self.tracker, now)
+                stalled = spin.update(actions, now)
+                if stalled is not None:
+                    result["reason"] = f"Car {stalled} exceeded the continuous rotation limit"
+                    break
                 await self.send(actions)
                 entry = {
                     "t": round(now - t0, 3),

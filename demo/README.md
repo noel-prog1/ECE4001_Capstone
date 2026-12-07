@@ -14,16 +14,16 @@ cars' compass + ultrasonic ─BLE─▶ sensors.CarSensors ─────┘  (
 |---|---|
 | `swarm_demo.ipynb` | The demo: connect → camera → car check → compass → goal → run → results. One object per car or one shared object (`OBJECTS`) |
 | `scene.py` | Decodes arrow-page packets (front *i* belongs to car *i*). `Rectifier` learns the camera's tilt; `ViewBounds` is the usable part of the picture. |
-| `controller.py` | Cooperative push for any number of cars, in floor coordinates. Predicts each car's pose from the commands sent since the frame, keeps lost cars and the object on their last-seen positions, makes lost cars retrace their path, and learns where cars leave the picture. With `sensors`, also uses each car's compass and ultrasonic sensor (below). |
-| `runner.py` | Live loop (one command every 140 ms; stops on stale camera data), car check, compass calibration, goal teaching. |
-| `sim.py` | Simulated cars, object and camera: same packets, same firmware rules, policy-simulator speeds. The camera can be tilted, with far markers too small to detect, darker patches, the object hiding cars and markers read back to front for seconds at a time. Each car has a simulated compass (with the real car's motor effects and sudden offset jumps) and ultrasonic sensor. |
+| `controller.py` | Cooperative push for any number of cars, in floor coordinates. Predicts each car's pose from the commands sent since the frame, keeps lost cars and the object on their last-seen positions, makes lost cars retrace their path, and learns where cars leave the picture. Follows a live goal dot, and can pause every car while a marker is hidden (below). With `sensors`, also uses each car's compass and ultrasonic sensor (below). |
+| `runner.py` | Live loop (one command every 140 ms; stops on stale camera data; ends a run if a car keeps turning on the spot), car check, compass calibration, goal teaching. |
+| `sim.py` | Simulated cars, objects and camera: same packets, same firmware rules, policy-simulator speeds (or each car its own speed). The camera can be tilted, with far markers too small to detect, darker patches, the object hiding cars and markers read back to front for seconds at a time, or hand-held (the view drifts, turns, zooms and shakes a little), with a goal dot sent in live-goal packets. Markers can drop out for several frames at a time, as real ones do. Each car has a simulated compass (with the real car's motor effects and sudden offset jumps) and ultrasonic sensor. |
 | `plot.py` | Top-down pictures, in floor coordinates |
 | `jitter_test.py` | Measures tracking jitter and recommends `SMOOTH` |
 | `sensor_test.ipynb` | Tests the car's own compass and ultrasonic sensor; saves every reading to `runs/sensor_test_*.json` |
 | `sensors.py` | Compass heading from the raw magnetometer (works with the board upright), ultrasonic filtering, and `CarSensors`: each car's compass and ultrasonic state for the controller |
 | `test_demo.py` | `python -m unittest -v test_demo` |
 
-**Markers.** Each car carries one long solid triangle (about 2:1), tip forward, centred, with a different colour per car. The object carries the page's **Target** colour. The goal is taught by placing the object at the destination and running the goal cell.
+**Markers.** Each car carries one long solid triangle (about 2:1), tip forward, centred, with a different colour per car. The object carries the page's **Target** colour (one object per car: **Object 1**, **Object 2**, …). The goal is a flat dot on the floor in the page's **Goal marker** colour (`LIVE_GOAL = True`), or is taught by placing the object at the destination and running the goal cell (`LIVE_GOAL = False`).
 
 **Physical setup that matters** (from the first real test): the marker must lie **flat and level**, mounted on a card across the top of the car rather than bent over the upright micro:bit. The object should be a box **as low as the ultrasonic sensors allow**: a tall cup hides cars behind it and appears shifted when viewed at an angle. The camera should be **high and pointing as straight down as possible**, covering about 1.2 m of floor.
 
@@ -39,7 +39,7 @@ cars' compass + ultrasonic ─BLE─▶ sensors.CarSensors ─────┘  (
 
 **When tracking drops out.**
 - **Brief loss** (glare, shadow, behind the object): the car keeps going on its last-seen position, predicted forward from its commands, for up to 0.8 s. The object's last position is held for up to 3 s.
-- **Longer loss:** the car retraces its path back to where it was last seen, then turns on the spot in steps, then backs up a little and looks again, for up to 25 s.
+- **Longer loss:** with `STOP_WHEN_HIDDEN = True` (the notebook default), every car waits after 0.8 s until the car is seen again, then carries on where it was. With `False`, the car retraces its path back to where it was last seen, then turns on the spot in steps, then backs up a little and looks again, for up to 25 s.
 - **Leaving the picture:** a car lost while driving toward an edge marks that edge, and later targets keep further from it for the rest of the session.
 
 **Car sensors in the demo** (`SENSORS = True`). Every car streams its raw magnetic field and ultrasonic distance about 8 times a second (`T<id>:<ms>` → `Y<id>:…`).
@@ -82,3 +82,26 @@ Simulated benefit (100 layouts per cell, hard tilted camera, compass with the re
 (Before the car sensors and the longer search for lost cars; see the table above for those.)
 
 Real cars will need tuning: see `PushParams`.
+
+### Goal dot, three cars and safety settings
+
+**Goal dot** (`LIVE_GOAL = True`). A flat dot on the floor (e.g. a 5 cm paper circle) marks the destination, in a colour used by no car, object or the floor. On the camera page choose **Goal marker** and tap it. The page then sends the goal with the cars and objects in every frame (packet format: [`../arrow/README.md`](../arrow/README.md)), so the destination follows the picture when the camera moves, for example when the phone is held by hand. One dot corrects for the camera shifting, not for its tilt, so keep it pointing straight down. While a car or object stands on the dot (objects pushed into the goal often do), its last-seen position is kept; with nothing near it, the cars stop after 3 s (`goal_hold`). `LIVE_GOAL = False` teaches a fixed goal as before, for a camera on a fixed mount. The camera page must be the current `arrow/index.html` (with *Goal marker*); the GitHub Pages site serves the `main` branch.
+
+**Safety settings** (notebook setup; used in `sim` mode too):
+- `STOP_WHEN_HIDDEN = True`: every car stops while any car's marker has been unseen for more than 0.8 s (`lost_grace`, the same as the coast time), and carries on where it was once the marker is back. Shorter flicker is ridden out as before. Use `False` with a tilted camera: far markers drop out so often there that the cars would hardly move (see the table).
+- `MAX_SPIN_S = 4.0`: a run ends if a car keeps turning on the spot that long without a break (about two full turns at the real cars' turn rate). In normal runs the longest unbroken turn is typically 1.3 s and now and then up to 3 s, so a shorter limit ends good runs.
+
+**Before any car moves** (`ble`), setup sends each car its ID and pings it, and repeats the check once the phone is streaming. A car that fails is reported as *missing or ambiguous*, *disconnected*, *ID write failed* (the laptop could not write to it) or *no firmware reply* (written, but no answer: check the firmware and the ID on the car's display). Step 2 also reports the camera's frame rate: below about 5 frames/s, lower *Detail* on the page and turn off other Bluetooth devices. If the phone stops sending during the car check, the check says so rather than reporting the markers as undetected. The laptop writes to the cars one at a time, and a car whose write fails is reconnected and sent its ID again.
+
+Simulated (200 layouts per row, 3 cars, one 14 cm object each, the real cars' speeds and turn rates (6.8–15.6 cm/s, 2.5–3.5 rad/s), markers missing for about 0.3 s at a time, the goal dot hidden whenever something stands on it, compass and ultrasonic on). *On target*: the objects really are within 6.3 cm of their places at the goal, measured on the floor.
+
+| Setup | Delivered | On target | Median time |
+|---|---|---|---|
+| Fixed goal, steady camera | 84% | 84% | 35 s |
+| Fixed goal, hand-held camera | 96% | 89% | 48 s |
+| Goal dot, hand-held camera; all cars stop at once when any marker or the goal dot is missing, restarting the plan; 2 s turn limit; no smoothing | 8% | 8% | 136 s |
+| **Goal dot, hand-held camera, current settings** | **96%** | **92%** | **39 s** |
+| Goal dot, steady camera, current settings | 90% | 88% | 37 s |
+| Goal dot, hand-held camera, current settings, 2 cars | 99% | 95% | 35 s |
+| Hard tilted camera, fixed goal | 56% | 30% | 54 s |
+| Hard tilted + hand-held camera, goal dot, `STOP_WHEN_HIDDEN` on / off | 4% / 49% | 2% / 24% | |

@@ -166,6 +166,26 @@ function buildObjectsPacket(objects, poses, w, h) {
   return Uint8Array.from([0x80 | poses.length, ...objects.flatMap(q),
     ...poses.flatMap(p => q(p?.rear)), ...poses.flatMap(p => q(p?.front))]);
 }
+// Live goal packets keep all detections from one frame in one BLE write.
+function buildLiveGoalPacket(goal, objects, poses, w, h, perBot) {
+  const q = p => p ? [Math.max(0, Math.min(126, Math.round(p.x / w * 126))),
+                      Math.max(0, Math.min(126, Math.round(p.y / h * 126)))] : [127, 127];
+  const points = [...q(goal), ...objects.flatMap(q),
+    ...poses.flatMap(p => q(p?.rear)), ...poses.flatMap(p => q(p?.front))];
+  const bytes = [0x40 | (perBot ? 0x80 : 0) | poses.length];
+  let bits = 0, count = 0;
+  for (const value of points) {
+    bits |= value << count;
+    count += 7;
+    if (count >= 8) {
+      bytes.push(bits & 255);
+      bits >>= 8;
+      count -= 8;
+    }
+  }
+  if (count) bytes.push(bits);
+  return Uint8Array.from(bytes);
+}
 /*END_PURE*/
 
 // ---- UI state ---------------------------------------------------------
@@ -178,9 +198,9 @@ let n = 3, tol = 15, sel = 0, cal = {}, lastPx = null, perBot = false;
 try { Object.assign(cal, JSON.parse(localStorage.getItem("arrowCal") || "{}")); n = +localStorage.getItem("n") || n; tol = +localStorage.getItem("tol") || tol; perBot = localStorage.getItem("objs") === "n"; } catch (e) {}
 const nObj = () => perBot ? n : 1;                 // object roles come first
 const roles = () => [...(perBot ? Array.from({ length: n }, (_, i) => "Object " + (i + 1)) : ["Target"]),
-                     ...Array.from({ length: n }, (_, i) => "Bot " + (i + 1) + " arrow")];
+                     ...Array.from({ length: n }, (_, i) => "Bot " + (i + 1) + " arrow"), "Goal marker"];
 const keys  = () => [...(perBot ? Array.from({ length: n }, (_, i) => "obj" + (i + 1)) : ["target"]),
-                     ...Array.from({ length: n }, (_, i) => "arrow" + (i + 1))];
+                     ...Array.from({ length: n }, (_, i) => "arrow" + (i + 1)), "goal"];
 const save = () => { try { localStorage.setItem("arrowCal", JSON.stringify(cal)); localStorage.setItem("n", n); localStorage.setItem("tol", tol); localStorage.setItem("objs", perBot ? "n" : "1"); } catch (e) {} };
 const hsl = c => c ? `hsl(${c.h},${Math.round(c.s * 100)}%,${Math.round(35 + c.v * 20)}%)` : "#555";
 function setStatus(t, cls) { $("status").textContent = t; $("status").className = cls || ""; }
@@ -345,7 +365,8 @@ function tick() {
   const blobs = analyze(lastPx, W, H, refs, tol);
   const objects = blobs.slice(0, nObj()).map(list => list[0] || null);
   const target = objects[0];
-  const poses = blobs.slice(nObj()).map(list => list.length ? arrowPose(list[0], W) : null);
+  const goal = blobs[nObj() + n][0] || null;
+  const poses = blobs.slice(nObj(), nObj() + n).map(list => list.length ? arrowPose(list[0], W) : null);
   perfMs = perfMs * 0.9 + (performance.now() - t0) * 0.1;
   if (++perfN % 12 === 0) {
     $("perf").textContent = `${W}×${H}, ${perfMs.toFixed(0)} ms` + (perfMs > 60 ? " (slow: lower Detail)" : "");
@@ -355,6 +376,7 @@ function tick() {
   vctx.font = "bold 14px system-ui";
   vctx.fillStyle = vctx.strokeStyle = "#fff";
   objects.forEach((o, i) => { if (o) vctx.fillText(perBot ? "O" + (i + 1) : "T", o.x*sx2, o.y*sy2); });
+  if (goal) vctx.fillText("Goal", goal.x*sx2, goal.y*sy2);
   poses.forEach((pose, i) => {
     if (!pose) return;
     const x = pose.front.x*sx2, y = pose.front.y*sy2;
@@ -370,7 +392,8 @@ function tick() {
 
   if (chr && !writing) {
     writing = true;
-    const pkt = perBot ? buildObjectsPacket(objects, poses, W, H) : buildPacket(target, poses, W, H);
+    const pkt = cal.goal ? buildLiveGoalPacket(goal, objects, poses, W, H, perBot)
+      : perBot ? buildObjectsPacket(objects, poses, W, H) : buildPacket(target, poses, W, H);
     const w = chr.writeValueWithoutResponse ? chr.writeValueWithoutResponse(pkt) : chr.writeValue(pkt);
     w.catch(() => {}).finally(() => { writing = false; });
   }

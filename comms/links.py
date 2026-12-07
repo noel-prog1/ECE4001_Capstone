@@ -190,8 +190,10 @@ class BleDirectLink(Link):
         try:
             while self._running and not bot.connected:
                 try:
+                    await bot.disconnect()
                     await bot.connect()
-                    await self._assign(bot)
+                    if not await self._assign(bot):
+                        raise RuntimeError("robot ID assignment write failed")
                     log.info("reconnected %s", bot.name)
                 except Exception as exc:              # noqa: BLE001
                     log.warning("reconnect %s failed: %s", bot.name, exc)
@@ -200,9 +202,39 @@ class BleDirectLink(Link):
             self._reconnecting.discard(bot.name)
 
     async def send_line(self, line: str) -> None:
-        delivered = await self.hub.send("all", line)
-        if delivered < self.n_bots:
+        target = "all"
+        if line.startswith(("P", "T")):
+            rid = int(line[1:line.index(":")])
+            bot = next((b for b in self.hub.bots if self.robot_id(b) == rid), None)
+            if bot is None:
+                return
+            target = bot.index
+        delivered = await self.hub.send(target, line)
+        if delivered < (self.n_bots if target == "all" else 1):
             log.debug("line %r reached %d bot(s)", line, delivered)
+
+    async def check_commands(self, timeout: float = 1.0) -> list[dict]:
+        """Check the actual firmware command path without moving any wheels."""
+        pinger = Pinger(self)
+        try:
+            reports = []
+            for rid, name in enumerate(self.names):
+                matches = [b for b in self.hub.bots if self.robot_id(b) == rid]
+                status = "missing or ambiguous"
+                if len(matches) == 1:
+                    bot = matches[0]
+                    if not bot.connected:
+                        status = "disconnected"
+                    elif not await self._assign(bot):
+                        status = "ID write failed"
+                    elif (rtt := await pinger.ping(rid, timeout)) is None:
+                        status = "no firmware reply"
+                    else:
+                        status = f"OK ({rtt * 1000:.0f} ms)"
+                reports.append({"id": rid, "name": name, "status": status})
+            return reports
+        finally:
+            self._listeners.remove(pinger._on_line)
 
     async def stop(self) -> None:
         self._running = False

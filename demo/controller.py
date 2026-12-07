@@ -54,6 +54,11 @@ class PushParams:
     min_gap: float = 1.1            # car centres kept this many car sizes apart
     edge_margin: float = 0.8        # keep approach targets this far inside the camera view (CL)
     # losing sight of things (glare, shadows, behind the object, out of frame)
+    stop_on_lost_robot: bool = False  # stop every car while a car's marker has been missing > lost_grace s
+    lost_grace: float = 0.8         # (shorter flicker is ridden out on the last-seen position, as `coast`)
+    max_spin_s: float = 0.0         # end the run if a car turns on the spot this long without a break (0 = off)
+    goal_hold: float = 3.0          # live goal: keep using the goal dot's last-seen position this long
+                                    # while it is hidden (e.g. by a passing car or object)
     coast: float = 0.8              # s to keep driving on a car's last-seen (predicted) position
                                     # (less for fast cars: at most about 2 car lengths blind)
     object_hold: float = 3.0        # s to keep using the object's last-seen position
@@ -120,6 +125,14 @@ class PushController:
         self.spots: Optional[list] = None            # per-car mode: each object's place in the goal (angles)
         self._pred: list[Optional[Pose]] = [None] * self.n
         self._hist = [deque(maxlen=24) for _ in range(self.n)]   # (t_effective, logical action)
+
+    def note_stopped(self, now: float) -> None:
+        """Every car was stopped outside the plan (a marker hidden for a
+        moment): remember it for dead reckoning, but keep each car's phase,
+        lane and place at the goal, so the run carries on where it was."""
+        for h in self._hist:
+            if not h or h[-1][1] != STOP:
+                h.append((now + self.p.cmd_latency, STOP))
 
     def last_logical(self, i: int) -> Optional[int]:
         return self._hist[i][-1][1] if self._hist[i] else None
@@ -465,6 +478,29 @@ class PushController:
         return out, yielding
 
 
+class SpinWatch:
+    """Notices a car that keeps turning on the spot (PushParams.max_spin_s,
+    0 = off): usually a marker read the wrong way round, or a car the camera
+    has lost. Used by the hardware runner and the simulator alike."""
+
+    def __init__(self, n_cars: int, limit_s: float) -> None:
+        self.limit = limit_s
+        self.since: list = [None] * n_cars
+
+    def update(self, actions, now: float) -> Optional[int]:
+        """Feed the actions just decided; returns a car that has been turning
+        on the spot for `limit` s without a break, else None."""
+        if self.limit <= 0:
+            return None
+        for i, a in enumerate(actions):
+            if a in (ROT_L, ROT_R):
+                if self.since[i] is None:
+                    self.since[i] = now
+            else:
+                self.since[i] = None
+        return next((i for i, t0 in enumerate(self.since) if t0 is not None and now - t0 >= self.limit), None)
+
+
 class DemoBrain:
     """Everything between the tracker and the cars, shared by the live runner
     and the fast simulator:
@@ -497,7 +533,7 @@ class DemoBrain:
         object's position (so a pushed object is followed).
     """
 
-    def __init__(self, n_cars: int, params: PushParams, goal_img: Point,
+    def __init__(self, n_cars: int, params: PushParams, goal_img: Optional[Point],
                  max_age: float = 0.4, done_hold: float = 1.0,
                  insets: Optional[list] = None, sensors=None,
                  assign: Optional[list] = None) -> None:
@@ -519,6 +555,8 @@ class DemoBrain:
         self._motion_t = [-math.inf] * n_cars
         self.assign = assign                         # per-car objects: car i pushes object assign[i]
         self._last_objs: dict = {}                   # object k -> (centre, time last seen or measured)
+        self._seen_t: list = [None] * n_cars         # when each car's marker was last in a frame
+        self._goal_seen: Optional[tuple] = None      # live goal: (image position, time) of the last sighting
         self._done_since: Optional[float] = None
         self.stats = {"flips_fixed": [0] * n_cars, "compass_coast": [0] * n_cars,
                       "compass_return": [0] * n_cars, "sonar_object": 0}
@@ -737,12 +775,60 @@ class DemoBrain:
             return None
         return sum(e[0] for e in ests) / len(ests), sum(e[1] for e in ests) / len(ests)
 
+    def _live_goal(self, frame, tracker) -> Optional[Point]:
+        """The goal dot in this frame, or where it was last seen: for goal_hold
+        s, and for as long as an object or car is right next to that spot (it is
+        then most likely standing on the dot, as objects pushed into the goal do)."""
+        if frame.img_goal is not None:
+            self._goal_seen = (frame.img_goal, frame.t)
+            return frame.img_goal
+        if self._goal_seen is None:
+            return None
+        img, t_seen = self._goal_seen
+        if frame.t - t_seen <= self.ctrl.p.goal_hold or self._goal_covered(img, frame, tracker):
+            return img
+        return None
+
+    def _goal_covered(self, img_goal: Point, frame, tracker) -> bool:
+        """An object or car is next to where the dot was last seen. Generous,
+        because a hand-held camera moves while the dot is hidden."""
+        L, p = tracker.arrow_len, self.ctrl.p
+        if not L:
+            return False
+        gx, gy = tracker.to_floor(img_goal)
+        objs = [v[0] for v in self._last_objs.values()]    # objects seen (or held) last step
+        cars = [r for r in frame.robots if r is not None]
+        return (any(math.hypot(o[0] - gx, o[1] - gy) < (p.object_width + 0.5) * L for o in objs) or
+                any(math.hypot(r.x - gx, r.y - gy) < 1.5 * L for r in cars))
+
+    def _hidden_cars(self, frame) -> list[int]:
+        """Cars whose marker has been missing for longer than lost_grace s
+        (or was never seen)."""
+        out = []
+        for i in range(self.n):
+            if i < len(frame.robots) and frame.robots[i] is not None:
+                self._seen_t[i] = frame.t
+            elif self._seen_t[i] is None or frame.t - self._seen_t[i] > self.ctrl.p.lost_grace:
+                out.append(i)
+        return out
+
     def decide(self, tracker, now: float):
         frame, p = tracker.latest, self.ctrl.p
-        if frame is None or now - frame.t > self.max_age:
-            self.ctrl.reset()
+        camera_stale = frame is None or now - frame.t > self.max_age
+        img_goal = hidden = None
+        if not camera_stale:
+            img_goal = self._live_goal(frame, tracker) if self.goal_img is None else self.goal_img
+            hidden = self._hidden_cars(frame) if p.stop_on_lost_robot else []
+        if camera_stale or img_goal is None or hidden:
             self._done_since = None
-            return [None] * self.n, {"status": "Camera data missing or stale; cars stopped",
+            if camera_stale:
+                self.ctrl.reset()
+                status = "Camera data missing or stale"
+            else:                               # a pause: the run carries on where it was
+                self.ctrl.note_stopped(now)
+                status = ("Goal marker missing" if img_goal is None else
+                          f"Robot marker missing (car {', '.join(map(str, hidden))})")
+            return [None] * self.n, {"status": status + ". Cars stopped.",
                                      "done": False, "finished": False, "track": ["-"] * self.n,
                                      "modes": ["-"] * self.n, "targets": [None] * self.n}
         unit = tracker.arrow_len
@@ -826,7 +912,7 @@ class DemoBrain:
                 objs[k], obj_track[k] = est, "ultrasonic"
                 self._last_objs[k] = (est, frame.t)
                 self.stats["sonar_object"] += 1
-        goal = tracker.to_floor(self.goal_img)
+        goal = tracker.to_floor(img_goal)
         obstacles = {}                                       # best guesses for cars out of sight
         for i in range(self.n):
             if robots[i] is not None or self._last[i] is None or now - (self._lost_at[i] or now) > p.recover:
