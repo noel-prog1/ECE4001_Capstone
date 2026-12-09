@@ -65,6 +65,33 @@ class Decoding(unittest.TestCase):
             tr.on_packet(encode_live_goal_packet((gx, 0.5), [(0.3, 0.3)], [(0.1, 0.1)], [(0.2, 0.1)], False), t)
         self.assertAlmostEqual(tr.latest.img_goal[0], 0.52, delta=0.01)
 
+    def test_live_goal_persists_and_filters_new_detections(self):
+        tracker = Tracker()
+        brain = DemoBrain(1, PushParams(stop_on_lost_robot=True), None)
+
+        def update(t, goal_x, goal_y):
+            coords = (goal_x, goal_y, 45, 63, 15, 63, 25, 63)
+            packed = sum(value << (7 * i) for i, value in enumerate(coords))
+            tracker.on_packet(bytes([0x41]) + packed.to_bytes(7, "little"), t)
+            return brain.decide(tracker, t)[1]
+
+        info = update(1.0, 127, 127)
+        self.assertIn("Goal marker missing", info["status"])
+
+        first = byte_to_view(181, 127)
+        self.assertEqual(update(1.1, 90, 63)["goal"], first)
+        self.assertEqual(update(1.2, 2, 2)["goal"], first)  # one false detection
+        self.assertEqual(update(1.3, 90, 63)["goal"], first)
+        self.assertEqual(update(2.0, 127, 127)["goal"], first)
+
+        moved = byte_to_view(202, 121)
+        update(2.1, 100, 60)
+        self.assertEqual(update(2.2, 100, 60)["goal"], moved)
+        self.assertEqual(update(2.3, 127, 127)["goal"], moved)
+        actions, info = brain.decide(tracker, 10.0)
+        self.assertEqual(actions, [None])
+        self.assertIn("Camera data missing or stale", info["status"])
+
     def test_y_points_up(self):
         # front higher in the picture (smaller byte y) = heading +90 deg
         f = decode_arrow_packet(bytes([1, 255, 255, 100, 150, 100, 120]))
@@ -713,8 +740,9 @@ class LiveGoalAndSafety(unittest.TestCase):
         self.run_steps(brain, tr, 0.0, 0.28)
         _, info = self.run_steps(brain, tr, 0.42, 2.8, goal=None)          # briefly hidden: held
         self.assertNotIn("Goal marker missing", info["status"])
-        _, info = self.run_steps(brain, tr, 2.94, 3.8, goal=None)          # > 3 s, nothing near it
-        self.assertIn("Goal marker missing", info["status"])
+        _, info = self.run_steps(brain, tr, 2.94, 3.8, goal=None)          # > 3 s: the tracker still holds it
+        self.assertNotIn("Goal marker missing", info["status"])
+        self.assertIsNotNone(tr.latest.img_goal)
 
         tr, brain = Tracker(), DemoBrain(2, PushParams(), None)
         near = [(0.97, 0.47), self.OBJS[1]]                               # object 1 delivered onto the dot

@@ -26,6 +26,7 @@ import math
 import time
 from collections import deque
 from dataclasses import dataclass
+from statistics import median
 from typing import Optional
 
 import numpy as np
@@ -320,6 +321,9 @@ class Tracker:
     is not seen in the current frame stays None here; DemoBrain decides how
     long to keep using its last known position.
 
+    The live goal uses the median of the last three detections in image
+    coordinates and holds that estimate across missed detections.
+
     Front/back flips: the page decides which end of a triangle is the front
     from its shape, and gets it wrong now and then (bent or untapered markers,
     oblique views). A car cannot turn 180 degrees between two frames, so a
@@ -334,6 +338,7 @@ class Tracker:
         self.smooth = max(1, smooth)
         self.rect = rectifier or Rectifier()
         self._hist: dict = {}
+        self._goal_history: deque[tuple[float, float]] = deque(maxlen=3)
         self._last_h: dict = {}                     # car -> (image heading, t)
         self._flips: dict = {}                      # car -> recent "was flipped" flags
         self.latest: Optional[Frame] = None
@@ -385,9 +390,13 @@ class Tracker:
             frame.img_objects = list(img.objects)
         if self.smooth > 1:
             frame = self._smoothed(frame)
-            frame.img_goal = self._smooth_point("goal", img.img_goal)   # same delay as the cars
-        else:
-            frame.img_goal = img.img_goal
+        if img.img_goal is not None:
+            self._goal_history.append(img.img_goal)
+        if len(self._goal_history) == 3:
+            frame.img_goal = (median(x for x, _ in self._goal_history),
+                              median(y for _, y in self._goal_history))
+        elif self._goal_history:
+            frame.img_goal = self._goal_history[0]
         self.latest = frame
         self.count += 1
         self._lengths.extend(r.length for r in frame.robots if r is not None)

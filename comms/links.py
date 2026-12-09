@@ -213,7 +213,7 @@ class BleDirectLink(Link):
         if delivered < (self.n_bots if target == "all" else 1):
             log.debug("line %r reached %d bot(s)", line, delivered)
 
-    async def check_commands(self, timeout: float = 1.0) -> list[dict]:
+    async def check_commands(self, timeout: float = 2.0) -> list[dict]:
         """Check the actual firmware command path without moving any wheels."""
         pinger = Pinger(self)
         try:
@@ -227,10 +227,15 @@ class BleDirectLink(Link):
                         status = "disconnected"
                     elif not await self._assign(bot):
                         status = "ID write failed"
-                    elif (rtt := await pinger.ping(rid, timeout)) is None:
-                        status = "no firmware reply"
                     else:
-                        status = f"OK ({rtt * 1000:.0f} ms)"
+                        # BLE startup or processing the ID assignment can delay
+                        # or lose the first UART reply.
+                        status = "no firmware reply after 3 attempts"
+                        for _ in range(3):
+                            rtt = await pinger.ping(rid, timeout)
+                            if rtt is not None:
+                                status = f"OK ({rtt * 1000:.0f} ms)"
+                                break
                 reports.append({"id": rid, "name": name, "status": status})
             return reports
         finally:

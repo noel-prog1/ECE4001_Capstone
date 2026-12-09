@@ -193,6 +193,24 @@ class BleDirect(unittest.TestCase):
             self.assertEqual([b.sent[-1] for b in link.hub.bots], ["P2:3", "P0:1", "P1:2"])
         asyncio.run(run())
 
+    def test_preflight_retries_missing_reply_with_a_new_sequence(self):
+        class DroppingHub(FakeHub):
+            async def send(self, target, text):
+                if text == "P0:1" or text.startswith("P1:"):
+                    return await next(bot for bot in self.bots if bot.index == target).send_line(text)
+                return await super().send(target, text)
+
+        async def run():
+            link = links.BleDirectLink(self.NAMES, hub_cls=DroppingHub)
+            await link.start()
+            reports = await link.check_commands(timeout=0.01)
+            self.assertTrue(reports[0]["status"].startswith("OK"))
+            self.assertEqual(reports[1]["status"], "no firmware reply after 3 attempts")
+            self.assertTrue(reports[2]["status"].startswith("OK"))
+            self.assertEqual(link.hub.bots[1].sent[-2:], ["P0:1", "P0:2"])
+
+        asyncio.run(run())
+
     def test_reconnect_reassigns_id(self):
         async def run():
             link = links.BleDirectLink(self.NAMES, hub_cls=FakeHub, retry_s=0.01)
